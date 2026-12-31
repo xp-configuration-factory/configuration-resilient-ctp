@@ -7,205 +7,19 @@ function reads real wall-clock time:
   - 1         -> any observed heartbeat is "stale"
 The decision is asserted via the own heartbeat's role tag, which mirrors
 status.managementPolicy (leader -> ["*"], standby -> ["Observe"]).
+
+The cases in the ``*_cases`` modules pin the composed objects and the status
+whole, and that nothing else is composed.
 """
 
 import yaml
-from models.io.k8s.apimachinery.pkg.apis.meta import v1 as k8s
-from models.io.upbound.dev.meta.compositiontest import v1alpha1 as ct
 
-COMPOSITION = "apis/resilientcontrolplane/composition.yaml"
-XRD = "apis/resilientcontrolplane/definition.yaml"
-
-MEMBER_A = {"id": "cp-a", "provider": "aws", "region": "us-east-1",
-            "geoTag": "us", "priority": 1}
-MEMBER_B = {"id": "cp-b", "provider": "aws", "region": "us-west-2",
-            "geoTag": "us", "priority": 2}
-MEMBER_AZ = {"id": "cp-az", "provider": "azure", "region": "eastus",
-             "geoTag": "eu", "priority": 2}
-MEMBER_AZ_PRI1 = {"id": "cp-az", "provider": "azure", "region": "eastus",
-                  "geoTag": "eu", "priority": 1}
-MEMBER_GCP = {"id": "cp-gcp", "provider": "gcp", "region": "asia-southeast1",
-              "geoTag": "ap", "priority": 3}
-
-
-def xr(name, identity, members, *, gslb=None, k8gb=None, heartbeat=None,
-       failback=None, status=None):
-    spec = {"identity": identity, "members": members,
-            "gslb": gslb or {"hostname": "app.cloud.example.com",
-                             "strategy": "failover"}}
-    if k8gb:
-        spec["k8gb"] = k8gb
-    if heartbeat:
-        spec["heartbeat"] = heartbeat
-    if failback:
-        spec["failback"] = failback
-    obj = {"apiVersion": "resilient.platform.upbound.io/v1alpha1",
-           "kind": "ResilientControlPlane",
-           "metadata": {"name": name, "namespace": "default"},
-           "spec": spec}
-    if status:
-        obj["status"] = status
-    return obj
-
-
-def peer_hb(cp_id, region, epoch, role):
-    """An observed peer heartbeat Parameter (Observe MR)."""
-    return {
-        "apiVersion": "ssm.aws.m.upbound.io/v1beta1", "kind": "Parameter",
-        "metadata": {
-            "name": f"recon-heartbeat-{cp_id}", "namespace": "default",
-            "annotations": {
-                "crossplane.io/composition-resource-name": f"heartbeat-peer-{cp_id}"},
-        },
-        "spec": {"managementPolicies": ["Observe"],
-                 "forProvider": {"region": region}},
-        "status": {"atProvider": {"tags": {
-            "last-reconciliation-timestamp-utc": str(epoch),
-            "resilient-role": role,
-            "resilient-cp-id": cp_id}}},
-    }
-
-
-def assert_role(role):
-    return {
-        "apiVersion": "ssm.aws.m.upbound.io/v1beta1", "kind": "Parameter",
-        "metadata": {"annotations": {
-            "crossplane.io/composition-resource-name": "heartbeat-self"}},
-        "spec": {
-            "forProvider": {"tags": {"resilient-role": role}},
-            # v2 namespaced MRs require providerConfigRef.kind.
-            "providerConfigRef": {"kind": "ProviderConfig"},
-        },
-    }
-
-
-def peer_hb_azure(cp_id, location, epoch, role):
-    """An observed peer heartbeat Resource Group (Azure Observe MR)."""
-    return {
-        "apiVersion": "azure.m.upbound.io/v1beta1", "kind": "ResourceGroup",
-        "metadata": {
-            "name": f"recon-heartbeat-{cp_id}", "namespace": "default",
-            "annotations": {
-                "crossplane.io/composition-resource-name": f"heartbeat-peer-{cp_id}"},
-        },
-        "spec": {"managementPolicies": ["Observe"],
-                 "forProvider": {"location": location}},
-        "status": {"atProvider": {"tags": {
-            "last-reconciliation-timestamp-utc": str(epoch),
-            "resilient-role": role,
-            "resilient-cp-id": cp_id}}},
-    }
-
-
-def assert_role_azure(role):
-    """Assert the Azure control plane's own heartbeat Resource Group role."""
-    return {
-        "apiVersion": "azure.m.upbound.io/v1beta1", "kind": "ResourceGroup",
-        "metadata": {"annotations": {
-            "crossplane.io/composition-resource-name": "heartbeat-self"}},
-        "spec": {
-            "forProvider": {"tags": {"resilient-role": role}},
-            "providerConfigRef": {"kind": "ProviderConfig"},
-        },
-    }
-
-
-def peer_hb_gcp(cp_id, location, epoch, role):
-    """An observed peer heartbeat GCS Bucket (GCP Observe MR). GCP carries the
-    heartbeat in labels, not tags."""
-    return {
-        "apiVersion": "storage.gcp.m.upbound.io/v1beta1", "kind": "Bucket",
-        "metadata": {
-            "name": f"recon-heartbeat-{cp_id}", "namespace": "default",
-            "annotations": {
-                "crossplane.io/composition-resource-name": f"heartbeat-peer-{cp_id}"},
-        },
-        "spec": {"managementPolicies": ["Observe"],
-                 "forProvider": {"location": location}},
-        "status": {"atProvider": {"labels": {
-            "last-reconciliation-timestamp-utc": str(epoch),
-            "resilient-role": role,
-            "resilient-cp-id": cp_id}}},
-    }
-
-
-def assert_role_gcp(role):
-    """Assert the GCP control plane's own heartbeat GCS Bucket role (labels)."""
-    return {
-        "apiVersion": "storage.gcp.m.upbound.io/v1beta1", "kind": "Bucket",
-        "metadata": {"annotations": {
-            "crossplane.io/composition-resource-name": "heartbeat-self"}},
-        "spec": {
-            "forProvider": {"labels": {"resilient-role": role}},
-            "providerConfigRef": {"kind": "ProviderConfig"},
-        },
-    }
-
-
-def gslb_resource(service_health, *, hostname=None, healthy_ips=None,
-                  exposed_ips=None):
-    """A k8gb Gslb status. Pass hostname+healthy_ips+exposed_ips to make this
-    cluster GSLB-*active* (its exposed ingress IPs appear in the healthy DNS
-    records); omit them to model a healthy-but-not-serving (passive) geo."""
-    status = {"serviceHealth": service_health}
-    if hostname and healthy_ips is not None:
-        status["healthyRecords"] = {hostname: healthy_ips}
-    if exposed_ips is not None:
-        status["loadBalancer"] = {"exposedIps": exposed_ips}
-    return {
-        "apiVersion": "k8gb.absa.oss/v1beta1", "kind": "Gslb",
-        "metadata": {"name": "app", "namespace": "default"},
-        "status": status,
-    }
-
-
-def observed_gslb(service_health, *, hostname="app.failover.example.test",
-                  healthy_ips=None, exposed_ips=None):
-    """The composition's OWN Gslb as an observed composed resource (keyed by
-    composition-resource-name gslb-app), so tests exercise reading serviceHealth
-    back from observed composed resources (not just the extra-resources fetch)."""
-    r = gslb_resource(service_health, hostname=hostname, healthy_ips=healthy_ips,
-                      exposed_ips=exposed_ips)
-    r["metadata"]["name"] = "gslb-app"
-    r["metadata"]["annotations"] = {
-        "crossplane.io/composition-resource-name": "gslb-app"}
-    return r
-
-
-def k8gb_operator_ready():
-    """An observed provider-helm Release for the k8gb operator reporting Ready,
-    used to prove the composition creates the Gslb only once k8gb is installed."""
-    return {
-        "apiVersion": "helm.m.crossplane.io/v1beta1", "kind": "Release",
-        "metadata": {"name": "k8gb-operator", "namespace": "default",
-                     "annotations": {
-                         "crossplane.io/composition-resource-name": "k8gb-operator"}},
-        "status": {"conditions": [{"type": "Ready", "status": "True"}]},
-    }
-
-
-# Context key the composition reads fetched Gslb resources from.
-EXTRA_RES_KEY = "apiextensions.crossplane.io/extra-resources"
-
-
-def gslb_context(service_health, **kw):
-    """Wrap a Gslb into the context shape function-extra-resources produces."""
-    return {EXTRA_RES_KEY: {"gslbs": [gslb_resource(service_health, **kw)]}}
-
-
-def test(name, the_xr, asserts, *, observed=None, extra=None, context=None):
-    spec = ct.Spec(
-        compositionPath=COMPOSITION, xrdPath=XRD, timeoutSeconds=60,
-        validate=True, xr=the_xr, assertResources=asserts,
-    )
-    if observed:
-        spec.observedResources = observed
-    if extra:
-        spec.extraResources = extra
-    if context:
-        spec.context = context
-    return ct.CompositionTest(metadata=k8s.ObjectMeta(name=name), spec=spec)
-
+from . import election_cases, gslb_cases, heartbeat_cases, k8gb_cases
+from .fixtures import (
+    MEMBER_A, MEMBER_AZ, MEMBER_AZ_PRI1, MEMBER_B, MEMBER_GCP, assert_role,
+    assert_role_azure, assert_role_gcp, gslb_context, k8gb_operator_ready,
+    observed_gslb, peer_hb, peer_hb_azure, test, xr,
+)
 
 tests = [
     # Single-member set, no peers, no GSLB (degraded) -> leader.
@@ -566,6 +380,11 @@ tests = [
                               healthy_ips=["1.1.1.1", "2.2.2.2", "3.3.3.3"],
                               exposed_ips=["3.3.3.3"])),
 ]
+
+tests += heartbeat_cases.tests
+tests += election_cases.tests
+tests += k8gb_cases.tests
+tests += gslb_cases.tests
 
 output = {"items": [t.model_dump(by_alias=True, exclude_none=True) for t in tests]}
 print(yaml.dump(output))
