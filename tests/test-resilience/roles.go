@@ -101,9 +101,9 @@ func peerObserved(owner member, epoch int, role string) object {
 			"managementPolicies": []string{"Observe"},
 			"forProvider":        object{region: owner.region},
 		},
-		"status": object{"atProvider": object{
-			k.tagsField: heartbeatTags(owner, fmt.Sprint(epoch), role, defaultLivenessKey),
-		}},
+		"status": object{
+			"atProvider": k.atProvider(false, heartbeatTags(owner, fmt.Sprint(epoch), role, defaultLivenessKey)),
+		},
 	}
 }
 

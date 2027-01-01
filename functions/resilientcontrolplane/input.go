@@ -141,10 +141,12 @@ func observedTags(observed map[resource.Name]resource.ObservedComposed, name res
 	if !ok {
 		return nil
 	}
-	// The same in every cloud but for the name: GCP calls them labels.
 	field := "tags"
 	if provider == providerGCP {
-		field = "labels"
+		// GCP calls them labels. The provider reports under labels only those that
+		// forProvider has, so none of a peer's, and under effectiveLabels all that
+		// are on the bucket.
+		field = "effectiveLabels"
 	}
 	tags, _, _ := unstructured.NestedStringMap(o.Resource.Object, "status", "atProvider", field)
 	return tags

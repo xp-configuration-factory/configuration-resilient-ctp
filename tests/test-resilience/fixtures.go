@@ -180,8 +180,8 @@ func composite(me member, members []member, spec object) object {
 	}
 }
 
-// A heartbeatKind is the heartbeat in one cloud, and the field that has its
-// tags.
+// A heartbeatKind is the heartbeat in one cloud, and the field of forProvider
+// that has its tags.
 type heartbeatKind struct{ apiVersion, kind, tagsField string }
 
 func heartbeatKindOf(provider string) heartbeatKind {
@@ -201,6 +201,21 @@ func heartbeatKindOf(provider string) heartbeatKind {
 	default:
 		panic(fmt.Sprintf("no heartbeat for the provider %q", provider))
 	}
+}
+
+// atProvider is what the provider reports of a heartbeat with these tags, the
+// member's own one or a peer's. In GCP labels has only the keys that are in
+// forProvider, so none of a peer's, and effectiveLabels all that are on the
+// bucket.
+func (k heartbeatKind) atProvider(own bool, tags object) object {
+	if k.tagsField != "labels" {
+		return object{k.tagsField: tags}
+	}
+	labels := object{}
+	if own {
+		labels = tags
+	}
+	return object{"labels": labels, "effectiveLabels": tags}
 }
 
 const (
@@ -247,7 +262,7 @@ func observedOwnHeartbeat(me member, epoch any, role string) object {
 func observedHeartbeatAs(name string, owner member, epoch any, role, livenessKey string) object {
 	k := heartbeatKindOf(owner.provider)
 	return observed(k.apiVersion, k.kind, name, object{
-		"atProvider": object{k.tagsField: heartbeatTags(owner, fmt.Sprint(epoch), role, livenessKey)},
+		"atProvider": k.atProvider(name == ownHeartbeatName, heartbeatTags(owner, fmt.Sprint(epoch), role, livenessKey)),
 	})
 }
 
