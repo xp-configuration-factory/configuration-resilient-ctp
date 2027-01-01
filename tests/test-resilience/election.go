@@ -1,0 +1,329 @@
+package main
+
+import (
+	"maps"
+	"strconv"
+)
+
+// An electionCase is about who leads, and expects the whole status that says so:
+// status.role and status.managementPolicy are what other compositions follow,
+// status.reason is what users read.
+type electionCase struct {
+	name     string
+	me       member
+	members  []member
+	spec     object // see composite
+	prior    object
+	observed []object
+	context  map[string]object
+	want     status
+}
+
+func (c electionCase) testCase() testCase {
+	// The composition makes no Gslb of its own here.
+	spec, gslb := object{}, object{"manage": false}
+	maps.Copy(spec, c.spec)
+	if given, ok := c.spec["gslb"].(object); ok {
+		maps.Copy(gslb, given)
+	}
+	spec["gslb"] = gslb
+	xr := composite(c.me, c.members, spec)
+	return testCase{
+		name:     c.name,
+		xr:       xr,
+		want:     []object{compositeWith(xr, c.want), ownHeartbeat(c.me, c.want.role)},
+		prior:    c.prior,
+		observed: c.observed,
+		context:  c.context,
+	}
+}
+
+func electionCases() []testCase {
+	first := member{id: "cp-a", provider: "aws", region: "us-east-1", geoTag: "us", priority: 1}
+	second := member{id: "cp-b", provider: "azure", region: "eastus", geoTag: "eu", priority: 2}
+	third := member{id: "cp-c", provider: "gcp", region: "us-east4", geoTag: "ap", priority: 3}
+	fourth := member{id: "cp-d", provider: "aws", region: "ap-south-1", geoTag: "in", priority: 4}
+	fifth := member{id: "cp-e", provider: "aws", region: "sa-east-1", geoTag: "sa", priority: 5}
+
+	const (
+		handoff          = "2020-02-03T04:05:06Z"
+		firstUnreadable  = "higher-priority peer(s) unreadable, holding standby (fail-safe): ['cp-a']"
+		startsHysteresis = "promotion candidate; starting hysteresis"
+	)
+
+	cases := []electionCase{
+		// --- The role changes, or it doesn't ----------------------------------
+
+		// The first reconcile: there was no role before, so nothing was handed
+		// over.
+		{
+			name: "first-reconcile-leader", me: first, members: []member{first},
+			want: status{role: "leader", reason: leads},
+		},
+		{
+			name: "leader-stays-leader", me: first, members: []member{first},
+			prior: object{"role": "leader", "lastHandoffTime": handoff},
+			want:  status{role: "leader", reason: leads, handoff: handoff},
+		},
+		{
+			name: "standby-stays-standby", me: second, members: []member{first, second},
+			spec:     object{"heartbeat": alwaysFresh},
+			prior:    object{"role": "standby", "lastHandoffTime": handoff},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: "higher-priority leader(s) still active: ['cp-a']",
+				peers: []peer{{first, alive}}, handoff: handoff,
+			},
+		},
+
+		// A leader whose geo k8gb calls unhealthy steps down.
+		{
+			name: "unhealthy-leader-steps-down", me: first, members: []member{first, second},
+			prior:   object{"role": "leader", "lastHandoffTime": handoff},
+			context: fetchedGslbs(active(object{hostname: healthy, "api.cloud.example.com": unhealthy})),
+			want: status{
+				role: "standby", reason: "GSLB not eligible (healthy=False, active=True)",
+				unhealthy: true, peers: []peer{{second, unreadable}}, handoff: newTime,
+			},
+		},
+
+		// The peer with the higher priority is dead and the hysteresis is over.
+		{
+			name: "standby-takes-over", me: second, members: []member{first, second},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1", "lastHandoffTime": handoff},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}}, handoff: newTime},
+		},
+
+		// It keeps the leadership while the peer is dead. Its own last heartbeat is
+		// recent, so it has led without a break and needs no second hysteresis.
+		{
+			name: "interim-leader-stays-leader", me: second, members: []member{first, second},
+			prior: object{
+				"role": "leader", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "", "lastHandoffTime": handoff,
+			},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}}, handoff: handoff},
+		},
+
+		// With an old heartbeat it was gone for a while. Another member may have
+		// taken over in the meantime, so it goes through the hysteresis again.
+		{
+			name: "returning-interim-leader-starts-hysteresis", me: second, members: []member{first, second},
+			prior: object{
+				"role": "leader", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
+			},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: startsHysteresis,
+				candidateSince: newEpochString, peers: []peer{{first, dead}}, handoff: newTime,
+			},
+		},
+
+		// --- k8gb's verdict on this geo ---------------------------------------
+
+		{
+			name: "own-gslb-unhealthy", me: first, members: []member{first},
+			observed: []object{observedOwnGslb(passive(object{hostname: unhealthy}))},
+			want: status{
+				role: "standby", reason: "GSLB not eligible (healthy=False, active=False)", unhealthy: true, inactive: true,
+			},
+		},
+
+		// k8gb hasn't checked anything yet: that isn't healthy.
+		{
+			name: "gslb-without-a-verdict", me: first, members: []member{first},
+			context: fetchedGslbs(active(object{})),
+			want:    status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+
+		// Of several Gslbs the one that has the hostname counts.
+		{
+			name: "gslb-of-the-hostname-counts", me: first, members: []member{first},
+			context: fetchedGslbs(
+				gslbStatus(object{"other.example.com": unhealthy}, "other.example.com", []string{"198.51.100.1"}, []string{"192.0.2.1"}),
+				serving()),
+			want: status{role: "leader", reason: leads},
+		},
+
+		// --- A peer with a higher priority that can't be read -----------------
+
+		// Not to see it isn't to know that it is dead.
+		{
+			name: "unreadable-higher-peer-holds", me: second, members: []member{first, second},
+			want: status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
+		},
+
+		// With failover k8gb sends the traffic to one geo only. If that is this one,
+		// the peer doesn't serve, and it no longer holds this member.
+		{
+			name: "unreadable-higher-peer-yields-to-the-active-geo", me: second, members: []member{first, second},
+			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			context: fetchedGslbs(serving()),
+			want:    status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
+		},
+
+		// With the other strategies every healthy geo is active: that says nothing
+		// about the peer.
+		{
+			name: "unreadable-higher-peer-holds-with-round-robin", me: second, members: []member{first, second},
+			spec:    object{"gslb": object{"strategy": "roundRobin"}},
+			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			context: fetchedGslbs(serving()),
+			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
+		},
+		{
+			name: "unreadable-higher-peer-holds-with-geoip", me: second, members: []member{first, second},
+			spec:    object{"gslb": object{"strategy": "geoip"}},
+			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			context: fetchedGslbs(serving()),
+			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
+		},
+
+		// Where k8gb sends the traffic elsewhere, both reasons are given.
+		{
+			name: "unreadable-higher-peer-holds-the-passive-geo", me: second, members: []member{first, second},
+			context: fetchedGslbs(passive(object{hostname: healthy})),
+			want: status{
+				role: "standby", reason: "GSLB not eligible (healthy=True, active=False); " + firstUnreadable,
+				inactive: true, peers: []peer{{first, unreadable}},
+			},
+		},
+
+		// --- The hysteresis before a takeover ---------------------------------
+
+		{
+			name: "hysteresis-starts", me: second, members: []member{first, second},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: startsHysteresis, candidateSince: newEpochString, peers: []peer{{first, dead}},
+			},
+		},
+
+		// It lasts hysteresisPeriods x writeThrottleSeconds, and keeps its start.
+		{
+			name: "hysteresis-goes-on", me: second, members: []member{first, second},
+			spec: object{
+				"heartbeat": object{"writeThrottleSeconds": 500000000}, "failback": object{"hysteresisPeriods": 2},
+			},
+			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: matching("^hysteresis [0-9]+s/1000000000s$"),
+				candidateSince: strconv.Itoa(longAgo), peers: []peer{{first, dead}},
+			},
+		},
+
+		// Without the two fields it is 3 x 60 seconds.
+		{
+			name: "hysteresis-goes-on-with-the-default-times", me: second, members: []member{first, second},
+			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(farFuture)},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: matching("^hysteresis -[0-9]+s/180s$"),
+				candidateSince: strconv.Itoa(farFuture), peers: []peer{{first, dead}},
+			},
+		},
+
+		// The peer is back: the hysteresis is over, and the next one starts anew.
+		{
+			name: "hysteresis-ends-when-the-peer-is-back", me: second, members: []member{first, second},
+			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			observed: []object{observedHeartbeat(first, farFuture, "standby")},
+			want: status{
+				role: "standby", reason: "higher-priority peer(s) alive: ['cp-a']", peers: []peer{{first, aliveFromTheFuture}},
+			},
+		},
+
+		// --- Several peers ----------------------------------------------------
+
+		// A member with a higher priority that comes back waits for the interim
+		// leaders.
+		{
+			name: "returning-member-waits-for-lower-leaders", me: first, members: []member{third, first, second},
+			spec:  object{"heartbeat": alwaysFresh},
+			prior: object{"role": "standby"},
+			observed: []object{
+				observedHeartbeat(second, longAgo, "leader"), observedHeartbeat(third, longAgo, "leader"),
+			},
+			want: status{
+				role: "standby", reason: "waiting for lower-priority leader(s) ['cp-c', 'cp-b'] to release (two-phase handoff)",
+				peers: []peer{{third, alive}, {second, alive}},
+			},
+		},
+
+		// It doesn't wait for a dead leader, a standby or one that can't be read.
+		{
+			name: "returning-member-waits-for-nobody-else", me: first, members: []member{first, second, third, fourth},
+			prior: object{"role": "standby"},
+			observed: []object{
+				observedHeartbeat(second, longAgo, "leader"), observedHeartbeat(third, farFuture, "standby"),
+			},
+			want: status{
+				role: "leader", reason: leads,
+				peers:   []peer{{second, dead}, {third, aliveFromTheFuture}, {fourth, unreadable}},
+				handoff: newTime,
+			},
+		},
+
+		// Every peer that holds this member is named, in the order of the members.
+		{
+			name: "two-higher-leaders-in-one-reason", me: third, members: []member{second, first, third},
+			spec: object{"heartbeat": alwaysFresh},
+			observed: []object{
+				observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, longAgo, "leader"),
+			},
+			want: status{
+				role: "standby", reason: "higher-priority leader(s) still active: ['cp-b', 'cp-a']",
+				peers: []peer{{second, alive}, {first, alive}},
+			},
+		},
+		{
+			name: "every-kind-of-block-in-one-reason", me: fifth, members: []member{first, second, third, fourth, fifth},
+			spec: object{"heartbeat": alwaysFresh},
+			observed: []object{
+				observedHeartbeat(second, longAgo, "standby"),
+				observedHeartbeat(third, longAgo, "leader"),
+				observedHeartbeat(fourth, longAgo, "standby"),
+			},
+			want: status{
+				role: "standby",
+				reason: "higher-priority leader(s) still active: ['cp-c']; " +
+					"higher-priority peer(s) alive: ['cp-b', 'cp-d']; " + firstUnreadable,
+				peers: []peer{{first, unreadable}, {second, alive}, {third, alive}, {fourth, alive}},
+			},
+		},
+	}
+
+	out := make([]testCase, 0, len(cases)+1)
+	for _, c := range cases {
+		out = append(out, c.testCase())
+	}
+	return append(out, directWithoutCredentials(fourth, first, second, third))
+}
+
+// directWithoutCredentials: with directApi and without credentials no peer can
+// be read, in no cloud. The observed heartbeats, all of them dead, aren't used in
+// their place: they would make this member a candidate. They are composed all the
+// same.
+func directWithoutCredentials(me member, peers ...member) testCase {
+	xr := composite(me, append(peers[:len(peers):len(peers)], me), object{
+		"heartbeat": object{"read": "directApi", "readTimeoutSeconds": 1},
+	})
+	observed := make([]object, len(peers))
+	for i, p := range peers {
+		observed[i] = observedHeartbeat(p, longAgo, "leader")
+	}
+	return testCase{
+		name: "direct-read-without-credentials",
+		xr:   xr,
+		want: alsoStatus(
+			nothingBut(xr, append([]object{ownHeartbeat(me, "standby")}, peerHeartbeats(peers...)...)...),
+			status{
+				role:   "standby",
+				reason: "higher-priority peer(s) unreadable, holding standby (fail-safe): ['cp-a', 'cp-b', 'cp-c']",
+				peers:  peersIn(unreadable, peers...),
+			}),
+		observed: observed,
+	}
+}

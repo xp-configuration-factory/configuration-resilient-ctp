@@ -1,0 +1,316 @@
+package main
+
+import (
+	"fmt"
+	"maps"
+
+	"k8s.io/utils/ptr"
+
+	helmv1beta1 "dev.upbound.io/models/io/crossplane/m/helm/v1beta1"
+	metav1 "dev.upbound.io/models/io/k8s/meta/v1"
+	metav1alpha1 "dev.upbound.io/models/io/upbound/dev/meta/v1alpha1"
+	ssmv1beta1 "dev.upbound.io/models/io/upbound/m/aws/ssm/v1beta1"
+	azurev1beta1 "dev.upbound.io/models/io/upbound/m/azure/v1beta1"
+	storagev1beta1 "dev.upbound.io/models/io/upbound/m/gcp/storage/v1beta1"
+)
+
+// What the cases are made of: members, composite resources, observed objects
+// and the CompositionTest itself.
+
+const (
+	// longAgo is dead with the default freshnessTTLSeconds and alive with
+	// alwaysFresh.
+	longAgo = 1700000000
+	// farFuture is always recent, whatever the limit: its age is negative.
+	farFuture = 9999999999
+)
+
+// alwaysFresh makes every heartbeat count as alive that has a time.
+var alwaysFresh = object{"freshnessTTLSeconds": 999999999}
+
+const (
+	// namespace has the composite resource in the cases that use composite.
+	namespace = "resilience"
+
+	hostname = "app.cloud.example.com"
+
+	// What k8gb says about a hostname.
+	healthy   = "Healthy"
+	unhealthy = "Unhealthy"
+
+	defaultLivenessKey = "last-reconciliation-timestamp-utc"
+
+	resourceNameAnnotation = "crossplane.io/composition-resource-name"
+	externalNameAnnotation = "crossplane.io/external-name"
+)
+
+// An object is a resource, or a part of one, as a plain map: unlike the typed
+// models it can carry an expression key.
+type object = map[string]any
+
+// A testCase is a CompositionTest.
+type testCase struct {
+	name string
+	xr   object
+	want []object // assertResources
+
+	// prior is the status that the member had before. A status in xr would be
+	// merged into the rendered composite resource and hide a field that the
+	// function no longer writes. So the function gets it from a copy of the
+	// composite resource in extraResources, which replaces xr as its input.
+	prior    object
+	observed []object
+	// context is what the pipeline's first step has put there: see fetchedGslbs.
+	context map[string]object
+}
+
+func (c testCase) build() metav1alpha1.CompositionTest {
+	spec := &metav1alpha1.CompositionTestSpec{
+		CompositionPath: ptr.To("apis/resilientcontrolplane/composition.yaml"),
+		XrdPath:         ptr.To("apis/resilientcontrolplane/definition.yaml"),
+		TimeoutSeconds:  ptr.To(60),
+		Validate:        ptr.To(true),
+		Xr:              &c.xr,
+		AssertResources: &c.want,
+	}
+	if c.prior != nil {
+		// The copy has to list the observed resources, or they aren't observed.
+		before := maps.Clone(c.xr)
+		before["status"] = c.prior
+		before["spec"] = maps.Clone(c.xr["spec"].(object))
+		before["spec"].(object)["crossplane"] = object{"resourceRefs": resourceRefs(c.observed)}
+		spec.ExtraResources = &[]object{before}
+	}
+	if len(c.observed) > 0 {
+		spec.ObservedResources = &c.observed
+	}
+	if c.context != nil {
+		spec.Context = &c.context
+	}
+	return metav1alpha1.CompositionTest{
+		APIVersion: ptr.To(metav1alpha1.CompositionTestAPIVersionmetaDevUpboundIoV1Alpha1),
+		Kind:       ptr.To(metav1alpha1.CompositionTestKindCompositionTest),
+		Metadata:   &metav1.ObjectMeta{Name: ptr.To(c.name)},
+		Spec:       spec,
+	}
+}
+
+func resourceRefs(resources []object) []object {
+	refs := []object{}
+	for _, r := range resources {
+		refs = append(refs, object{
+			"apiVersion": r["apiVersion"],
+			"kind":       r["kind"],
+			"name":       r["metadata"].(object)["name"],
+		})
+	}
+	return refs
+}
+
+// A member is a control plane of the set.
+type member struct {
+	id       string
+	provider string
+	region   string
+	geoTag   string
+	priority int
+	// providerConfigName is left out of spec.members if it is empty.
+	providerConfigName string
+}
+
+// identity is the member as spec.identity.
+func (m member) identity() object {
+	return object{
+		"id": m.id, "provider": m.provider, "region": m.region, "geoTag": m.geoTag, "priority": m.priority,
+	}
+}
+
+// entry is the member as an entry of spec.members.
+func (m member) entry() object {
+	entry := m.identity()
+	if m.providerConfigName != "" {
+		entry["providerConfigName"] = m.providerConfigName
+	}
+	return entry
+}
+
+func entries(members []member) []object {
+	out := make([]object, len(members))
+	for i, m := range members {
+		out[i] = m.entry()
+	}
+	return out
+}
+
+const (
+	xrAPIVersion = "resilient.platform.upbound.io/v1alpha1"
+	xrKind       = "ResilientControlPlane"
+)
+
+// composite is the composite resource of the member me. Its spec has what every
+// case needs, and the fields in spec. k8gb isn't installed unless a case says
+// so. Of gslb only the fields given are replaced. A field that is nil, of spec
+// or of its gslb, is left out.
+func composite(me member, members []member, spec object) object {
+	full := object{
+		"identity": me.identity(),
+		"members":  entries(members),
+		"k8gb":     object{"install": "never"},
+	}
+	maps.Copy(full, spec)
+	gslb := object{"hostname": hostname, "strategy": "failover"}
+	if given, ok := spec["gslb"].(object); ok {
+		maps.Copy(gslb, given)
+	}
+	full["gslb"] = gslb
+	for _, o := range []object{full, gslb} {
+		maps.DeleteFunc(o, func(_ string, v any) bool { return v == nil })
+	}
+	return object{
+		"apiVersion": xrAPIVersion,
+		"kind":       xrKind,
+		"metadata":   object{"name": "set-" + me.id, "namespace": namespace},
+		"spec":       full,
+	}
+}
+
+// A heartbeatKind is the heartbeat in one cloud, and the field that has its
+// tags.
+type heartbeatKind struct{ apiVersion, kind, tagsField string }
+
+func heartbeatKindOf(provider string) heartbeatKind {
+	switch provider {
+	case "aws":
+		return heartbeatKind{
+			string(ssmv1beta1.ParameterAPIVersionssmAwsMUpboundIoV1Beta1), string(ssmv1beta1.ParameterKindParameter), "tags",
+		}
+	case "azure":
+		return heartbeatKind{
+			string(azurev1beta1.ResourceGroupAPIVersionazureMUpboundIoV1Beta1), string(azurev1beta1.ResourceGroupKindResourceGroup), "tags",
+		}
+	case "gcp":
+		return heartbeatKind{
+			string(storagev1beta1.BucketAPIVersionstorageGcpMUpboundIoV1Beta1), string(storagev1beta1.BucketKindBucket), "labels",
+		}
+	default:
+		panic(fmt.Sprintf("no heartbeat for the provider %q", provider))
+	}
+}
+
+const (
+	releaseAPIVersion = string(helmv1beta1.ReleaseAPIVersionhelmMCrossplaneIoV1Beta1)
+	releaseKind       = string(helmv1beta1.ReleaseKindRelease)
+
+	// The project has no model for a Gslb.
+	gslbAPIVersion = "k8gb.absa.oss/v1beta1"
+	gslbKind       = "Gslb"
+)
+
+// The names of the composed objects, in metadata.name and in the annotation.
+const (
+	ownHeartbeatName  = "heartbeat-self"
+	ingressName       = "k8gb-nginx-ingress"
+	operatorName      = "k8gb-operator"
+	gslbName          = "gslb-app"
+	demoAppName       = "gslb-demo-app"
+	demoServiceName   = "gslb-demo-svc"
+	peerHeartbeatName = "heartbeat-peer-%s" // with the id of the peer
+)
+
+func observed(apiVersion, kind, name string, status object) object {
+	return object{
+		"apiVersion": apiVersion,
+		"kind":       kind,
+		"metadata": object{
+			"name": name, "namespace": namespace, "annotations": object{resourceNameAnnotation: name},
+		},
+		"status": status,
+	}
+}
+
+// observedHeartbeat is the heartbeat of a peer as its provider last read it.
+func observedHeartbeat(owner member, epoch any, role string) object {
+	return observedHeartbeatAs(fmt.Sprintf(peerHeartbeatName, owner.id), owner, epoch, role, defaultLivenessKey)
+}
+
+// observedOwnHeartbeat is the heartbeat of the member itself.
+func observedOwnHeartbeat(me member, epoch any, role string) object {
+	return observedHeartbeatAs(ownHeartbeatName, me, epoch, role, defaultLivenessKey)
+}
+
+func observedHeartbeatAs(name string, owner member, epoch any, role, livenessKey string) object {
+	k := heartbeatKindOf(owner.provider)
+	return observed(k.apiVersion, k.kind, name, object{
+		"atProvider": object{k.tagsField: heartbeatTags(owner, fmt.Sprint(epoch), role, livenessKey)},
+	})
+}
+
+// heartbeatTags are all that the members know of each other. epoch is a string,
+// or an expression.
+func heartbeatTags(owner member, epoch any, role, livenessKey string) object {
+	return object{livenessKey: epoch, "resilient-role": role, "resilient-cp-id": owner.id}
+}
+
+func observedRelease(name string, ready bool) object {
+	status, reason := "False", "Unavailable"
+	if ready {
+		status, reason = "True", "Available"
+	}
+	return observed(releaseAPIVersion, releaseKind, name, object{"conditions": []object{{
+		"type":               "Ready",
+		"status":             status,
+		"reason":             reason,
+		"lastTransitionTime": "2026-01-01T00:00:00Z",
+	}}})
+}
+
+// observedOwnGslb is the Gslb that the composition made itself, with k8gb's
+// verdict.
+func observedOwnGslb(status object) object {
+	return observed(gslbAPIVersion, gslbKind, gslbName, status)
+}
+
+// gslbStatus is k8gb's verdict on this member's geo: the health of its
+// hostnames, and the healthy records, the addresses that the DNS answers with
+// for host. The geo is active if one of the exposed addresses, those of its own
+// load balancer, is among them.
+func gslbStatus(health object, host string, healthyRecords, exposedIPs []string) object {
+	return object{
+		"serviceHealth":  health,
+		"healthyRecords": object{host: healthyRecords},
+		"loadBalancer":   object{"exposedIps": exposedIPs},
+	}
+}
+
+// active is the status of a Gslb whose DNS answers lead to this geo, and
+// passive of one whose answers lead to another.
+func active(health object) object {
+	return gslbStatus(health, hostname, []string{"192.0.2.1"}, []string{"192.0.2.1"})
+}
+
+func passive(health object) object {
+	return gslbStatus(health, hostname, []string{"198.51.100.1"}, []string{"192.0.2.1"})
+}
+
+// serving is k8gb's verdict on a geo that is healthy and active.
+func serving() object { return active(object{hostname: healthy}) }
+
+// fetchedGslbs is the context with Gslbs of these statuses, in the shape in
+// which function-extra-resources, the pipeline's first step, puts there what it
+// has fetched.
+func fetchedGslbs(statuses ...object) map[string]object {
+	gslbs := make([]object, len(statuses))
+	for i, status := range statuses {
+		gslbs[i] = object{
+			"apiVersion": gslbAPIVersion,
+			"kind":       gslbKind,
+			"metadata":   object{"name": fmt.Sprintf("gslb-%d", i), "namespace": namespace},
+			"status":     status,
+		}
+	}
+	return contextWithGslbs(gslbs...)
+}
+
+func contextWithGslbs(gslbs ...object) map[string]object {
+	return map[string]object{"apiextensions.crossplane.io/extra-resources": {"gslbs": gslbs}}
+}
