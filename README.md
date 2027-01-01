@@ -21,7 +21,7 @@ never promoted simultaneously.
 An app team applies **one** `ResilientControlPlane` per control plane (see
 `examples/`). Everything installable is handled by the package:
 
-- `provider-helm` and `provider-kubernetes` are package **dependencies** (auto-installed).
+- `provider-helm` is a package **dependency** (auto-installed).
 - k8gb is **auto-installed** by the composition (`k8gb.install: auto`, the default)
   with an idempotent presence check — no manual `helm install`.
 - The composition **creates the k8gb `Gslb`** itself (`gslb.manage: true`, default),
