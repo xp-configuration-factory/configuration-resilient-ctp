@@ -26,18 +26,20 @@ func (d decision) managementPolicy() []string {
 
 // decide says whether this member leads. It does if k8gb calls its geo healthy
 // and active, and no other member is in its way. What is in doubt makes it a
-// standby: two leaders are worse than none.
+// standby: two leaders are worse than none. own is this member as the others see
+// it, by the heartbeat in its cloud.
 //
 // Two waits keep the number of leaders at one while the leadership moves:
 //   - The handoff: a member that comes back doesn't take the leadership while one
 //     with a lower priority says that it leads. That one sees it alive and steps
 //     down first.
 //   - The hysteresis: a member that takes over from one with a higher priority
-//     waits until that has been out of the way for a while.
+//     waits until that has been out of the way for a while. Once it leads, it
+//     doesn't wait again unless it was away.
 //
 // A network partition can still make two leaders if a heartbeat takes longer to
 // be seen than the hysteresis lasts.
-func decide(p *parameters, signal gslbSignal, peers []peer, prior priorStatus, now time.Time) decision {
+func decide(p *parameters, signal gslbSignal, own peer, peers []peer, prior priorStatus, now time.Time) decision {
 	var higher, lower []peer
 	for _, other := range peers {
 		switch {
@@ -58,7 +60,7 @@ func decide(p *parameters, signal gslbSignal, peers []peer, prior priorStatus, n
 
 	if len(reasons) == 0 {
 		var wait string
-		wait, d.candidateSince = waitToLead(p, higher, lower, prior, now)
+		wait, d.candidateSince = waitToLead(p, own, higher, lower, prior, now)
 		if wait != "" {
 			reasons = append(reasons, wait)
 		}
@@ -117,7 +119,7 @@ func blockedBy(higher []peer, soleActive bool) []string {
 
 // waitToLead says what a member that nothing blocks still waits for, if
 // anything, and since when it is a candidate.
-func waitToLead(p *parameters, higher, lower []peer, prior priorStatus, now time.Time) (reason string, candidateSince int) {
+func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus, now time.Time) (reason string, candidateSince int) {
 	var leading []string
 	for _, other := range lower {
 		if other.fresh && other.role == roleLeader {
@@ -130,12 +132,7 @@ func waitToLead(p *parameters, higher, lower []peer, prior priorStatus, now time
 
 	epoch := int(now.Unix())
 	window := max(1, p.hysteresisPeriods) * max(1, p.heartbeat.writeThrottle)
-	// A role of leader in the status can be old: this member may have been dead
-	// since. It has led without a break only if its own last heartbeat is no older
-	// than the hysteresis, in which no other member can have taken over.
-	last := prior.selfHeartbeatEpoch
-	leads := prior.role == roleLeader && last > 0 && epoch-last <= window
-	if len(higher) == 0 || leads {
+	if len(higher) == 0 || leadsStill(p, own, prior, now, window) {
 		return "", 0
 	}
 	if prior.promotionCandidateSince <= 0 {
@@ -145,6 +142,29 @@ func waitToLead(p *parameters, higher, lower []peer, prior priorStatus, now time
 		return fmt.Sprintf("hysteresis %ds/%ds", elapsed, window), prior.promotionCandidateSince
 	}
 	return "", 0
+}
+
+// leadsStill says whether this member has led without a break up to now. That its
+// status says leader isn't enough: it may have been away since, and another
+// member may have taken over. None has in two cases:
+//
+//   - Its status is no older than the hysteresis, which a member that takes over
+//     waits out. Only the one with the highest priority doesn't wait. This member
+//     steps down when it reads that one's heartbeat.
+//   - Its own heartbeat, as last seen in its cloud, says leader and isn't older
+//     than freshnessTTLSeconds. Up to then it counts as alive for all others that
+//     can read it, whether they wait or not. The status has to be as recent: if
+//     it isn't, the run that wrote the heartbeat didn't get to write the status.
+//
+// With a short hysteresis the second one is what keeps a leader: in normal
+// operation the heartbeat gets older than writeThrottleSeconds by the time until
+// Crossplane runs the function again, about a minute.
+func leadsStill(p *parameters, own peer, prior priorStatus, now time.Time, hysteresis int) bool {
+	if prior.role != roleLeader {
+		return false
+	}
+	age := int(now.Unix()) - prior.selfHeartbeatEpoch
+	return age <= hysteresis || own.fresh && own.role == roleLeader && age <= p.heartbeat.freshnessTTL
 }
 
 // leadershipChange tells the user that the role of this member has changed.

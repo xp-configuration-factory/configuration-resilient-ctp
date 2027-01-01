@@ -133,6 +133,36 @@ func electionCases() []testCase {
 			},
 		},
 
+		// Its heartbeat is older than the hysteresis, 60 seconds, in normal operation
+		// too. For the others it is alive, by freshnessTTLSeconds, so none of them has
+		// taken over. Here that time is between the ages of the two heartbeats.
+		{
+			name: "interim-leader-stays-leader-with-a-short-hysteresis", me: second, members: []member{first, second},
+			spec: object{"heartbeat": object{"freshnessTTLSeconds": 450000000}, "failback": shortHysteresis},
+			prior: object{
+				"role": "leader", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
+			},
+			observed: []object{observedHeartbeat(first, 1300000000, "leader"), observedOwnHeartbeat(second, longAgo, "leader")},
+			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}}, handoff: handoff},
+		},
+
+		// With the shortest times that the API accepts, and an old heartbeat: for the
+		// others it was dead.
+		{
+			name: "returning-interim-leader-starts-the-shortest-hysteresis", me: second, members: []member{first, second},
+			spec: object{
+				"heartbeat": object{"freshnessTTLSeconds": 30, "writeThrottleSeconds": 10}, "failback": shortHysteresis,
+			},
+			prior: object{
+				"role": "leader", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
+			},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedOwnHeartbeat(second, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: startsHysteresis,
+				candidateSince: newEpochString, peers: []peer{{first, dead}}, handoff: newTime,
+			},
+		},
+
 		// --- k8gb's verdict on this geo ---------------------------------------
 
 		{

@@ -542,7 +542,9 @@ spec:
                         lead at the same time. It has to be longer than
                         writeThrottleSeconds plus about 80 seconds, in which
                         Crossplane runs the function again and the provider
-                        writes the heartbeat.
+                        writes the heartbeat. A member that has taken over also
+                        goes by it to stay leader, see
+                        failback.hysteresisPeriods.
 
                         With read mr the time until the provider reads it comes
                         on top. From writeThrottleSeconds plus 180 on, so 240
@@ -643,11 +645,22 @@ spec:
                         as soon as it sees that the interim leader has stepped
                         down.
 
-                        Keep the product above heartbeat.writeThrottleSeconds
-                        plus a minute. With a shorter one, for example 1 times
-                        60, a member that has taken over steps down again and
-                        again, because its own last heartbeat gets older than
-                        the product.
+                        A member that has taken over stays leader as long as its
+                        own heartbeat isn't older than this product or
+                        heartbeat.freshnessTTLSeconds, whichever is longer. If
+                        it was away for longer, it waits again, since another
+                        member can have taken over. In normal operation the
+                        heartbeat gets as old as heartbeat.writeThrottleSeconds
+                        plus about 80 seconds. Where both limits are shorter
+                        than that, for example with 1 times 10 and a
+                        freshnessTTLSeconds of 30, the member steps down again
+                        and again.
+
+                        With a product below 2 minutes, set
+                        heartbeat.freshnessTTLSeconds to at least
+                        heartbeat.writeThrottleSeconds plus 180. With less, a
+                        living leader can look dead for so long that another
+                        member takes over.
                       default: 3
                       minimum: 1
             status:

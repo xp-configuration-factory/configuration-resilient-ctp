@@ -106,8 +106,8 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 		in.peers = append(in.peers, peerOf(m, tags[i], p.heartbeat, now))
 	}
 
-	in.decision = decide(p, in.signal, in.peers, prior, now)
 	own := observedTags(observed, keyOwnHeartbeat, p.identity.provider)
+	in.decision = decide(p, in.signal, peerOf(p.identity, own, p.heartbeat, now), in.peers, prior, now)
 	in.heartbeatEpoch = heartbeatEpoch(own, p.heartbeat, in.decision.role, now)
 	return in, nil
 }
