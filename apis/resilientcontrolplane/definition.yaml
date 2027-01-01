@@ -18,7 +18,31 @@ spec:
           properties:
             spec:
               type: object
-              description: Specification for a resilient control plane member
+              description: >-
+                One member of a set of control planes that hold the same
+                resources. Every control plane of the set has one
+                ResilientControlPlane. They elect a leader, and status.role says
+                whether this control plane is it. This object only publishes the
+                role. Another composition follows it if
+                function-management-policies, which reads status.role, is in its
+                pipeline.
+
+                Create only one ResilientControlPlane per namespace. The objects
+                it composes have fixed names, so a second one never becomes
+                Synced, and its status.role can still say leader.
+
+                Who leads: the member with the lowest priority number that can.
+                A member can lead when no other member is in its way and, if
+                this package has created a Gslb, k8gb reports its geo healthy
+                and sends traffic to it. A member whose heartbeat is older than
+                heartbeat.freshnessTTLSeconds counts as dead and is never in the
+                way. Of the others, one with a lower number is in the way while
+                it is alive, and also when its heartbeat can't be read. With a
+                Gslb and gslb.strategy failover it is in the way only while it
+                is alive as leader. One with a higher number is in the way only
+                while it is alive as leader. A member that has a lower number
+                above it also waits before it starts to lead, see
+                failback.hysteresisPeriods.
               required:
                 - identity
                 - members
@@ -26,11 +50,25 @@ spec:
               properties:
                 providerConfigName:
                   type: string
-                  description: Default provider config name used for heartbeat resources
+                  description: >-
+                    Name of the ProviderConfig for this member's own heartbeat,
+                    and for the heartbeat of every other member that has no
+                    providerConfigName in members. It is a ProviderConfig of the
+                    provider of the member's cloud, in the namespace of this
+                    object. So with members in several clouds there has to be
+                    one of that name for each of them. A ClusterProviderConfig
+                    can't be used.
                   default: default
                 identity:
                   type: object
-                  description: Identity of this control plane in the resilience set
+                  description: >-
+                    Which member of the set this control plane is. Repeat the
+                    values of this control plane's entry in members. Nothing
+                    checks that there is such an entry, or that both say the
+                    same. The peers look for this member with the values in
+                    members: if the id, the provider or, in AWS, the region
+                    differs, they don't find its heartbeat, and if the priority
+                    differs, the members disagree about who goes first.
                   required:
                     - id
                     - provider
@@ -40,10 +78,25 @@ spec:
                   properties:
                     id:
                       type: string
-                      description: Control plane ID (matches its ControlPlane id)
+                      description: >-
+                        Id of this control plane, the same as in its entry in
+                        members. It makes the name of the heartbeat in the
+                        cloud, recon-heartbeat-<id>: an SSM parameter in AWS, a
+                        resource group in Azure, a Cloud Storage bucket in GCP.
+                        So it has to be unique among all sets that share an AWS
+                        account and region or an Azure subscription, and in GCP
+                        among all buckets of Cloud Storage, those of other
+                        organizations included. Two sets with the same id read
+                        each other's heartbeats. Use lower-case letters, digits
+                        and hyphens, with a letter or a digit at the end. In GCP
+                        it can have at most 47 characters, since the name of a
+                        bucket ends at 63.
                     provider:
                       type: string
-                      description: Cloud provider
+                      description: >-
+                        Cloud of this control plane. Its heartbeat is stored
+                        there. alibaba isn't implemented: with it, here or for a
+                        peer, the function fails and nothing is composed.
                       enum:
                         - aws
                         - azure
@@ -51,17 +104,32 @@ spec:
                         - alibaba
                     region:
                       type: string
-                      description: Cloud region where this control plane runs
+                      description: >-
+                        Region of this control plane, for example us-east-1 in
+                        AWS, eastus in Azure or us-east4 in GCP. Its heartbeat
+                        is stored there.
                     geoTag:
                       type: string
-                      description: Geographic tag for k8gb (e.g., us, eu, ap)
+                      description: >-
+                        Tag of this control plane's geo, for example us or eu.
+                        The k8gb that this package installs gets it as its own
+                        tag, and k8gb tells the clusters apart by it, so every
+                        member needs a different one. Without a k8gb of this
+                        package it has no effect.
                     priority:
                       type: integer
-                      description: Priority level (lower = higher priority = preferred primary)
+                      description: >-
+                        Rank of this control plane in the election, the same as
+                        in its entry in members. The lowest number is the
+                        preferred leader.
                       minimum: 1
                 members:
                   type: array
-                  description: All control planes in this resilience set
+                  description: >-
+                    All control planes of the set, this one included. Give every
+                    control plane the same list. Each one takes from it which
+                    heartbeats to read and who goes first, and nothing compares
+                    the lists.
                   minItems: 1
                   maxItems: 20
                   x-kubernetes-validations:
@@ -81,10 +149,18 @@ spec:
                     properties:
                       id:
                         type: string
-                        description: Member control plane ID
+                        description: >-
+                          Id of the member, the same as identity.id on that
+                          control plane. It makes the name of the member's
+                          heartbeat, recon-heartbeat-<id>, so what identity.id
+                          says about unique and valid ids holds here too.
                       provider:
                         type: string
-                        description: Member cloud provider
+                        description: >-
+                          Cloud in which the member stores its heartbeat, the
+                          same as identity.provider on that control plane.
+                          alibaba isn't implemented: with it, here or for a
+                          peer, the function fails and nothing is composed.
                         enum:
                           - aws
                           - azure
@@ -92,43 +168,86 @@ spec:
                           - alibaba
                       region:
                         type: string
-                        description: Member cloud region
+                        description: >-
+                          Region in which the member stores its heartbeat, the
+                          same as identity.region on that control plane.
                       geoTag:
                         type: string
-                        description: Member geographic tag
+                        description: >-
+                          Tag of the member's geo, the same as identity.geoTag
+                          on that control plane. The k8gb that this package
+                          installs gets the tags of the other members, to find
+                          their clusters. With gslb.strategy failover the tag of
+                          the member with the lowest priority number is the
+                          primary geo of the Gslb.
                       priority:
                         type: integer
-                        description: Member priority
+                        description: >-
+                          Rank of the member in the election, the same as
+                          identity.priority on that control plane. The lowest
+                          number is the preferred leader. Every member needs a
+                          different one.
                         minimum: 1
                       providerConfigName:
                         type: string
-                        description: Provider config to read this member's heartbeat (defaults to spec.providerConfigName)
+                        description: >-
+                          Name of the ProviderConfig with which this control
+                          plane observes the member's heartbeat: one of the
+                          provider of the member's cloud, in the namespace of
+                          this object. A ClusterProviderConfig can't be used.
+                          Without it, spec.providerConfigName is used. It has no
+                          effect in the entry of this control plane itself,
+                          whose heartbeat always uses spec.providerConfigName.
+                          With heartbeat.read directApi the ProviderConfig is
+                          still needed, but the function doesn't read the
+                          heartbeat with it.
                 gslb:
                   type: object
-                  description: Global server load balancing configuration
+                  description: >-
+                    Global load balancing of a hostname between the geos with
+                    k8gb. If this package has created a Gslb, what k8gb says
+                    about this geo decides with the heartbeats who leads.
+                    Without one, priority and heartbeats alone decide.
                   required:
                     - hostname
                     - strategy
                   properties:
                     hostname:
                       type: string
-                      description: The GSLB record whose health is watched
+                      description: >-
+                        DNS name that k8gb balances between the geos, for
+                        example app.cloud.example.com. The Gslb that this
+                        package creates is for this name, and this member leads
+                        only while k8gb's DNS answers for it include this geo.
+                        It has to be in one of the loadBalancedZones of k8gb, or
+                        k8gb refuses it.
                     strategy:
                       type: string
                       description: >-
-                        k8gb load-balancing strategy for WORKLOAD TRAFFIC (the
-                        data plane): "failover" serves one geo at a time;
-                        "roundRobin"/"geoip" serve multiple geos simultaneously
-                        ("active-active" traffic). This affects traffic
-                        distribution ONLY. It never changes control-plane
-                        leadership: the set always has exactly ONE management
-                        leader whose governed resources KEEP their author-declared
-                        managementPolicies (whatever the composition author set —
-                        NOT forced to ["*"]) while every other control plane
-                        reduces its governed resources to the passive policy
-                        (default ["Observe"]), in every strategy. All control
-                        planes receive the same claims/XRs; only the leader
-                        reconciles them.
+                        How k8gb spreads the traffic for the hostname. failover
+                        sends it to the member with the lowest priority number
+                        in members while that one is healthy, and otherwise to
+                        the other healthy geos. roundRobin sends it to all
+                        healthy geos in turn. geoip sends it to the healthy geo
+                        that is closest to the client if k8gb has a GeoIP
+                        database that knows the client, and to all healthy geos
+                        otherwise.
+
+                        Traffic to several geos never asks for several leaders,
+                        but the strategy does change the election if there is a
+                        Gslb. With failover, a member that k8gb sends traffic to
+                        no longer waits for one with a lower number that is a
+                        standby or can't be read, only for one that is alive as
+                        leader. This is how the leadership follows the traffic
+                        when the preferred geo is unhealthy or its region is
+                        down. With roundRobin and geoip a lower number that is
+                        alive or can't be read always holds the others back.
+
+                        With failover and three or more members, k8gb sends
+                        traffic to several geos while the preferred one is
+                        unhealthy. Two of them can then become leader at about
+                        the same time, until they have read each other's
+                        heartbeats.
                       enum:
                         - failover
                         - roundRobin
@@ -137,42 +256,61 @@ spec:
                     manage:
                       type: boolean
                       description: >-
-                        Whether the composition CREATES the k8gb Gslb for this
-                        hostname (default true), so a single claim yields a
-                        working GSLB signal. Set false to consume a Gslb you
-                        manage yourself. The Gslb is only created once k8gb is
-                        ready (its CRD exists).
+                        Whether this package creates the Gslb for the hostname,
+                        in the namespace of this object. It does so once the
+                        k8gb that it has installed is ready. So with
+                        k8gb.install never no Gslb is created either. Crossplane
+                        needs the right to manage gslbs.k8gb.absa.oss. With
+                        false, the health of a Gslb of your own isn't read: the
+                        member counts as healthy and serving whatever k8gb says,
+                        and priority and heartbeats alone decide who leads.
                       default: true
                     ingressClassName:
                       type: string
-                      description: Ingress class for the Gslb-managed ingress
+                      description: >-
+                        Ingress class of the ingress in the Gslb. It is used
+                        only while this package creates the Gslb. The default is
+                        the class of the ingress-nginx that this package
+                        installs with k8gb.
                       default: nginx
                     backendServiceName:
                       type: string
                       description: >-
-                        Name of the in-cluster Service the Gslb ingress routes
-                        to (your workload). Ignored when demoApp is true.
+                        Name of the Service that the hostname leads to, in the
+                        namespace of this object. It has to listen on port 80.
+                        k8gb calls this geo healthy while the Service has a Pod
+                        that is ready. It is used only while this package
+                        creates the Gslb, and ignored when demoApp is true.
                       default: app
                     demoApp:
                       type: boolean
                       description: >-
-                        Render a tiny nginx Deployment+Service behind the Gslb so
-                        k8gb has a real endpoint to health-check. Intended for
-                        onboarding/tests; scaling it to zero drives a live GSLB
-                        health failure.
+                        Creates a small nginx Deployment and its Service
+                        together with the Gslb, and uses them in place of
+                        backendServiceName, so that k8gb has something to check.
+                        It is meant for trying the package out. Without a Gslb
+                        of this package it has no effect.
                       default: false
                 k8gb:
                   type: object
-                  description: Optional k8gb installation configuration
+                  description: >-
+                    The k8gb that this package installs, with ingress-nginx and
+                    external-dns, as Helm releases in the namespace k8gb. The
+                    fields besides install have an effect only while it installs
+                    them.
                   properties:
                     install:
                       type: string
                       description: >-
-                        Whether the composition installs the k8gb operator.
-                        "auto" (default) installs it only if not already present,
-                        so a single claim brings up GSLB with no manual steps;
-                        "never" relies on heartbeat + priority alone; "always"
-                        forces install.
+                        Whether this package installs k8gb. auto and always both
+                        do. auto doesn't notice a k8gb that is already on the
+                        control plane, and installs its own beside it. never
+                        installs nothing. It is the value for a control plane
+                        that already has a k8gb. This package then creates no
+                        Gslb, and priority and heartbeats alone decide who
+                        leads. Changing it to never later uninstalls the k8gb
+                        that this package has installed, together with the CRD
+                        of the Gslbs.
                       enum:
                         - never
                         - auto
@@ -180,15 +318,28 @@ spec:
                       default: auto
                     version:
                       type: string
-                      description: k8gb version to install
+                      description: Version of the k8gb Helm chart to install.
                       default: v0.15.0
                     dnsProvider:
                       type: string
                       description: >-
-                        external-dns provider for publishing the load-balanced
-                        zone records (e.g. "aws" for Route53). When empty,
-                        external-dns is left provider-agnostic (no cloud DNS
-                        integration).
+                        DNS provider in which external-dns, installed with k8gb,
+                        publishes the records that delegate the
+                        loadBalancedZones to k8gb. It is limited to the
+                        parentZones.
+
+                        Empty doesn't turn external-dns off. It then runs with
+                        the defaults of its chart, the provider aws and the
+                        domain example.com, and with AWS credentials on the node
+                        it writes to Route53. The k8gb chart also refuses to
+                        install with a parentZone other than example.com then.
+                        So set it whenever you set dnsZones.
+
+                        Only for aws can this package hand over credentials, see
+                        extdnsCredentialsSecretName. For azure, google and
+                        cloudflare it passes on the name of the provider and
+                        nothing else, so external-dns has to get its credentials
+                        and settings in another way.
                       enum:
                         - ""
                         - aws
@@ -199,17 +350,24 @@ spec:
                     extdnsCredentialsSecretName:
                       type: string
                       description: >-
-                        Name of a Secret (in the k8gb namespace) holding the
-                        external-dns provider credentials. For aws/Route53 it
-                        must contain keys access_key_id, secret_access_key and
-                        (optionally) session_token. PREFER ambient identity
-                        (IRSA / Workload Identity) and leave this EMPTY; static
-                        keys are currently wired as env vars on the external-dns
-                        container, so scope them to Route53-only and rotate them.
-                        See examples/resilientcontrolplane-gslb.yaml.
+                        Name of a Secret in the namespace k8gb with the AWS
+                        credentials that external-dns uses for Route53, in the
+                        keys access_key_id, secret_access_key and, for temporary
+                        credentials, session_token. It is used only with
+                        dnsProvider aws. The credentials become environment
+                        variables of the external-dns container, so let them do
+                        nothing but change the records of the parentZones, and
+                        rotate them. It is better to leave this empty and to
+                        give the Pod of external-dns an AWS identity, for
+                        example with IAM roles for service accounts. This
+                        package doesn't set that up.
                     dnsZones:
                       type: array
-                      description: DNS zones for k8gb
+                      description: >-
+                        DNS zones that k8gb answers for. Set dnsProvider with
+                        them. Without them the function uses the zone
+                        cloud.example.com in example.com, which is of use only
+                        for trying the package out.
                       items:
                         type: object
                         required:
@@ -218,22 +376,35 @@ spec:
                         properties:
                           parentZone:
                             type: string
-                            description: Parent DNS zone
+                            description: >-
+                              DNS zone that exists at the dnsProvider.
+                              external-dns adds the records to it that delegate
+                              the loadBalancedZone to k8gb.
                           loadBalancedZone:
                             type: string
-                            description: Load balanced DNS zone
+                            description: >-
+                              Zone inside the parentZone that k8gb answers for,
+                              for example cloud.example.com in example.com. The
+                              hostname of the Gslb has to be in it.
                           negTTL:
                             type: integer
-                            description: Negative TTL in seconds
+                            description: >-
+                              Seconds for which a DNS resolver may remember that
+                              a name in the loadBalancedZone doesn't exist.
                             default: 30
                     edgeDNSServers:
                       type: array
-                      description: Edge DNS servers
+                      description: >-
+                        DNS servers that k8gb asks where the clusters of the
+                        other geos are. Each is an IP address or a host name,
+                        with a port (10.0.0.1:5353) if it isn't 53. They have to
+                        be able to resolve the parentZones. Without them the
+                        function uses 1.1.1.1.
                       items:
                         type: string
                     logLevel:
                       type: string
-                      description: k8gb operator log level
+                      description: Log level of the k8gb operator.
                       default: info
                       enum:
                         - debug
@@ -242,28 +413,55 @@ spec:
                         - error
                     helmProviderConfigName:
                       type: string
-                      description: provider-helm ProviderConfig used for the k8gb install
+                      description: >-
+                        Name of the ProviderConfig of provider-helm with which
+                        k8gb and ingress-nginx are installed, in the namespace
+                        of this object. It has to lead to the cluster of this
+                        control plane, since the Gslb is created there. A
+                        ClusterProviderConfig can't be used.
                       default: default
                 heartbeat:
                   type: object
-                  description: Heartbeat mechanism configuration
+                  description: >-
+                    How this member shows that it is alive, and how it reads
+                    that of the others. Each member writes the time and its role
+                    to its own heartbeat, a small resource in its cloud, through
+                    the provider. Use the same values on every control plane of
+                    the set.
                   properties:
                     read:
                       type: string
                       description: >-
-                        How peer heartbeats are READ. "mr" (default) reads the
-                        provider-observed Observe MR, which is gated by the
-                        provider --poll interval (10m default) and can cause
-                        false-stale/split-brain unless freshnessTTLSeconds is
-                        set above the poll. "directApi" reads the peer's cloud
-                        resource directly in-function (seconds-fresh, no --poll
-                        dependency). PREREQUISITE: the composition function pod
-                        must have read-only credentials for every peer's cloud,
-                        wired via a pre-created Function + DeploymentRuntimeConfig
-                        (see examples/directapi-heartbeat.yaml). Without them the
-                        direct read fails and the peer is treated as unreadable,
-                        holding this CP at standby (fail-safe). The WRITE path is
-                        unchanged either way.
+                        How the heartbeats of the other members are read.
+
+                        mr reads them through a managed resource that only
+                        observes the heartbeat, so it sees what the provider
+                        read last. The providers read a resource every 10
+                        minutes by default (--poll). If freshnessTTLSeconds is
+                        shorter than that, as its default is, a member that is
+                        alive looks dead most of the time, and two members can
+                        lead at the same time. Set freshnessTTLSeconds well
+                        above the sum of the poll interval and
+                        writeThrottleSeconds, or shorten the poll interval of
+                        the provider.
+
+                        directApi has the function read them from the cloud each
+                        time it runs, whatever the poll interval is. For that,
+                        the Pod of the function needs read access in the cloud
+                        of every other member: ssm:ListTagsForResource in AWS;
+                        read access to the resource group, and the variable
+                        AZURE_SUBSCRIPTION_ID, in Azure; storage.buckets.get in
+                        GCP. Give it that access with a DeploymentRuntimeConfig.
+                        The Pod has one identity per cloud, so it can't read
+                        members in two AWS accounts or two Azure subscriptions.
+
+                        A heartbeat that can't be read, for example for lack of
+                        credentials, doesn't mean that its member is dead. A
+                        member with a lower priority number that can't be read
+                        holds this one at standby, except with gslb.strategy
+                        failover while there is a Gslb and k8gb sends traffic to
+                        this geo. A member with a higher number that can't be
+                        read doesn't hold this one back.
                       enum:
                         - mr
                         - directApi
@@ -271,46 +469,71 @@ spec:
                     livenessKey:
                       type: string
                       description: >-
-                        Key under which each control plane stamps its last-reconcile
-                        epoch — the liveness marker peers read to judge freshness.
-                        Written as a tag on AWS/Azure and a label on GCP.
+                        Key of the tag, in GCP of the label, in which a
+                        heartbeat has its time, in seconds since the epoch. It
+                        has to be the same on every control plane of the set: a
+                        heartbeat without this key counts as one that can't be
+                        read. To be valid in every cloud, it starts with a
+                        lower-case letter and has only lower-case letters,
+                        digits and hyphens, at most 63. It must not be
+                        resilient-role or resilient-cp-id, the keys of the
+                        heartbeat's other two tags.
                       default: last-reconciliation-timestamp-utc
                     freshnessTTLSeconds:
                       type: integer
-                      description: Heartbeat freshness TTL in seconds
+                      description: >-
+                        Age in seconds above which the last known heartbeat of
+                        another member means that the member is dead. It no
+                        longer holds this one back then, whatever its priority.
+                        A short time makes a failover faster. One that is too
+                        short makes a living member look dead, and then two can
+                        lead at the same time. It has to be longer than
+                        writeThrottleSeconds plus about a minute, in which
+                        Crossplane runs the function again, and with read mr
+                        also plus the poll interval of the provider, 10 minutes
+                        by default. The default of 180 is long enough only for
+                        directApi or a shorter poll interval.
                       default: 180
                       minimum: 30
                     writeThrottleSeconds:
                       type: integer
-                      description: Minimum seconds between heartbeat writes
+                      description: >-
+                        Seconds that this member's heartbeat keeps its time
+                        before the member writes a new one. A change of the role
+                        is written at once. Crossplane runs the function about
+                        once a minute, so a heartbeat can get about a minute
+                        older than this. It is also one factor of the wait
+                        before a takeover, see failback.hysteresisPeriods.
                       default: 60
                       minimum: 10
                     readTimeoutSeconds:
                       type: integer
                       description: >-
-                        Per-call timeout (seconds) for directApi peer heartbeat
-                        reads (heartbeat.read=directApi). Cross-cloud or cold
-                        reads (e.g. an Azure-hosted function calling AWS SSM,
-                        plus the first AAD/OIDC token fetch) can exceed a small
-                        budget; too low yields spurious "peer unreadable" and
-                        blocks leader election. Tunable at runtime via the claim
-                        (no rebuild). Ignored in mr read mode.
+                        Timeout in seconds for reading the heartbeat of one
+                        other member with read directApi. It has no effect with
+                        mr. One that isn't read in time counts as one that can't
+                        be read, which can hold this member at standby, see
+                        read. The first read in a cloud takes longer, since the
+                        function also gets a token there, and so does one in
+                        another cloud or a distant region.
                       default: 10
                       minimum: 1
                 policyControl:
                   type: object
                   description: >-
-                    Management policy control configuration. Only "convention"
-                    mode is implemented today; "patch"/"both" (direct MR
-                    patching) are NOT YET IMPLEMENTED — the function does not
-                    read this block for patch mode (see docs/SPEC.md §9.2).
+                    This block has no effect: the function doesn't read it.
+                    Whatever it says, this object only publishes the role in its
+                    status, and doesn't change the resources of other
+                    compositions.
                   properties:
                     mode:
                       type: string
                       description: >-
-                        Policy toggle mechanism. "convention" (default) is the
-                        only implemented mode; "patch"/"both" are NOT YET
-                        IMPLEMENTED (deferred, see docs/SPEC.md §9.2).
+                        No effect. convention describes what always happens: the
+                        role is published in the status, and other compositions
+                        follow it. patch and both, which would change the
+                        policies of managed resources directly, are NOT YET
+                        IMPLEMENTED.
                       enum:
                         - convention
                         - patch
@@ -319,92 +542,162 @@ spec:
                     managedResourceSelector:
                       type: object
                       description: >-
-                        Selector for managed resources (patch mode only). NOT YET
-                        IMPLEMENTED — ignored until the patch path lands.
+                        No effect. It is meant to select the managed resources
+                        for the modes patch and both, which are NOT YET
+                        IMPLEMENTED.
                       properties:
                         matchLabels:
                           type: object
+                          description: >-
+                            No effect. Labels that a managed resource has to
+                            have to be selected.
                           additionalProperties:
                             type: string
                 failback:
                   type: object
-                  description: Automatic failback configuration
+                  description: >-
+                    How the leadership passes from one member to another.
                   properties:
                     automatic:
                       type: boolean
                       description: >-
-                        Enable automatic failback. NOT YET IMPLEMENTED as a
-                        toggle — the function does not read this field; failback
-                        is currently always automatic, damped by
-                        hysteresisPeriods.
+                        No effect: the function doesn't read this field, and a
+                        switch for it is NOT YET IMPLEMENTED. Failback is always
+                        automatic: when the member with the lowest priority
+                        number comes back, it becomes the leader again.
                       default: true
                     hysteresisPeriods:
                       type: integer
-                      description: Number of consecutive healthy periods before failback
+                      description: >-
+                        How long a member waits before it takes over from a
+                        member with a lower priority number that has failed or
+                        stepped down, in periods of
+                        heartbeat.writeThrottleSeconds. By default that is 3
+                        times 60, so 180 seconds. What lets it take over has to
+                        last the whole time, or the wait starts again.
+
+                        It isn't a wait before failback. The member with the
+                        lowest number never waits: when it comes back, it leads
+                        as soon as it sees that the interim leader has stepped
+                        down.
+
+                        Keep the product above heartbeat.writeThrottleSeconds
+                        plus a minute. With a shorter one, for example 1 times
+                        60, a member that has taken over steps down again and
+                        again, because its own last heartbeat gets older than
+                        the product.
                       default: 3
                       minimum: 1
             status:
               type: object
-              description: Observed state of the resilient control plane
+              description: >-
+                What the function decided when it last ran, and what it knew
+                then. It is written even if this object isn't Synced or Ready.
               properties:
                 role:
                   type: string
-                  description: Current role in the resilience set
+                  description: >-
+                    Whether this control plane leads the set (leader) or not
+                    (standby). It is written as soon as the function runs, also
+                    while this object isn't Synced or Ready. So it doesn't say
+                    that the heartbeat with this role has reached the cloud.
                   enum:
                     - leader
                     - standby
                 managementPolicy:
                   type: array
-                  description: Published management policy decision
+                  description: >-
+                    The role in other words: ["*"] on the leader, ["Observe"] on
+                    a standby. ["*"] means no more than leader. Which policies
+                    the resources of another composition have on the leader,
+                    that composition decides itself.
                   items:
                     type: string
                 selfHeartbeatEpoch:
                   type: integer
-                  description: Epoch seconds last written to this CP's own heartbeat
+                  description: >-
+                    Time in this member's own heartbeat, in seconds since the
+                    epoch, as the function last set it. The provider writes it
+                    to the cloud after that.
                 promotionCandidateSince:
                   type: string
-                  description: Epoch seconds since this CP became a promotion candidate (failover hysteresis)
+                  description: >-
+                    Since when this member has been waiting to take over from
+                    one with a lower priority number, in seconds since the
+                    epoch. Empty when it isn't waiting. See
+                    failback.hysteresisPeriods.
                 reason:
                   type: string
-                  description: Human-readable reason for current role/policy
+                  description: >-
+                    Why this member has this role, in words for people. The
+                    wording can change, so don't parse it.
                 gslb:
                   type: object
-                  description: GSLB status
+                  description: >-
+                    What k8gb says about this geo in the Gslb that this package
+                    has created. Without one, both values are true.
                   properties:
                     healthy:
                       type: boolean
-                      description: Whether GSLB considers this geo healthy
+                      description: >-
+                        Whether k8gb reports every hostname of the Gslb as
+                        healthy in this geo. false also while k8gb hasn't
+                        reported anything yet, true if there is no Gslb of this
+                        package.
                     isActiveForGeo:
                       type: boolean
-                      description: Whether GSLB considers this geo active
+                      description: >-
+                        Whether k8gb's DNS answers for the hostname include an
+                        address of this geo, so that it gets traffic. true if
+                        there is no Gslb of this package.
                 peers:
                   type: array
-                  description: Status of peer control planes
+                  description: >-
+                    The other members, as this control plane sees them.
                   items:
                     type: object
                     properties:
                       id:
                         type: string
-                        description: Peer control plane ID
+                        description: Id of the member in spec.members.
                       ageSeconds:
                         type: integer
-                        description: Age of peer's heartbeat in seconds
+                        description: >-
+                          Age in seconds of the member's last known heartbeat,
+                          or -1 when no heartbeat of it could be read.
                       fresh:
                         type: boolean
-                        description: Whether peer's heartbeat is fresh
+                        description: >-
+                          Whether the member counts as alive: its heartbeat
+                          could be read and isn't older than
+                          spec.heartbeat.freshnessTTLSeconds.
                       gslbHealthy:
                         type: boolean
-                        description: Whether GSLB reports peer's geo healthy
+                        description: >-
+                          Not the health of this peer. It repeats
+                          status.gslb.healthy, the health of this control
+                          plane's own geo, with the same value for every peer.
                       definitivelyDown:
                         type: boolean
-                        description: Whether peer is definitively down
+                        description: >-
+                          Whether the member counts as dead: its heartbeat could
+                          be read and is older than
+                          spec.heartbeat.freshnessTTLSeconds. It may still be
+                          alive, if what was read is old, see
+                          spec.heartbeat.read. false when the heartbeat can't be
+                          read.
                 lastHandoffTime:
                   type: string
                   format: date-time
-                  description: Timestamp of last leadership handoff
+                  description: >-
+                    When the role of this control plane last changed between
+                    leader and standby. Not set until it has changed once.
                 conditions:
                   type: array
-                  description: Standard Crossplane conditions
+                  description: >-
+                    Conditions that Crossplane sets on this object, such as
+                    Synced and Ready. The function writes none, and none of them
+                    says who leads.
                   items:
                     type: object
                     required:
@@ -415,12 +708,25 @@ spec:
                     properties:
                       lastTransitionTime:
                         type: string
+                        description: >-
+                          When the condition last changed from one status to
+                          another.
                         format: date-time
                       message:
                         type: string
+                        description: >-
+                          Details about the last change of the condition, for
+                          people.
                       reason:
                         type: string
+                        description: >-
+                          Reason for the last change of the condition, in one
+                          word.
                       status:
                         type: string
+                        description: >-
+                          Whether the condition holds: True, False or Unknown.
                       type:
                         type: string
+                        description: >-
+                          Name of the condition, for example Synced or Ready.
