@@ -1,440 +1,432 @@
 # configuration-resilient-ctp — Technical Specification
 
-Status: **Draft v0.1** (design agreed 2026-07-14)
-Function language: **Python** (generalized from the KCL-based `configuration-k8gb-bluegreen`)
+How the package works, and where its limits are. What you need to run it is in the
+[README](../README.md). What each field of the API does is in its description
+([`definition.yaml`](../apis/resilientcontrolplane/definition.yaml), or `kubectl explain
+resilientcontrolplane.spec`).
 
 ---
 
 ## 1. Purpose
 
-`configuration-resilient-ctp` is a Crossplane v2 Configuration package installed on **every control
-plane in a resilience set**. It makes exactly **one** control plane the *leader* — the one that
-**actively manages** the shared resources, each keeping the composition author's **intended**
-`managementPolicies` (e.g. `["*"]`, `[Create, Update, Observe]`, or `["Observe"]`) — while the
-others reduce to `["Observe"]`. It performs **autonomous failover and failback** when control planes
-suffer outages, with no human in the loop.
+`configuration-resilient-ctp` is a Crossplane v2 configuration that is installed on **every control
+plane of a set**. All of them hold the same composite resources. The package makes **one** of them
+the *leader*, the one that **manages** the shared cloud resources, while the others only observe
+them (`managementPolicies: ["Observe"]`). When control planes fail and come back, the leadership
+moves without anybody stepping in.
 
-> resilient-ctp decides **leadership**; it does not dictate the write-scope. The effective
-> `managementPolicies` per resource is applied by
-> [`function-management-policies`](https://github.com/upbound/function-management-policies) (§9.0):
-> the leader honors each resource's intended policy, standbys are reduced to `["Observe"]`. The
-> `["*"]` values below are illustrative of a "fully manage" intent, not a hardcoded value.
+The package doesn't create control planes, and doesn't touch the resources of other compositions. It
 
-It does **not** provision the control plane or own the workload resources. It only:
+1. **writes** this control plane's heartbeat,
+2. **reads** the heartbeats of the others, and what the local k8gb says about this geo,
+3. **decides** whether this control plane leads, and **publishes** that in its status, and
+4. **installs k8gb**, if it is wanted and not there yet (§4.1).
 
-1. **writes** this control plane's liveness heartbeat,
-2. **reads** peers' heartbeats and the local k8gb GSLB health,
-3. **decides + publishes** the management policy this control plane should apply, and toggles it, and
-4. **optionally installs k8gb** (opt-in, see §4.1) when the ctp packages don't yet provide it.
+Other compositions follow the decision with `function-management-policies` (§9). On the leader each
+resource then has the `managementPolicies` that the author of its composition chose, for example
+`["*"]` or `["Create", "Update", "Observe"]`. The package never widens them.
 
 ## 2. Background — the pattern being generalized
 
-`configuration-k8gb-bluegreen` (KCL) runs the same `GlobalApp` XR on every cluster. Standbys sit at
-`["Observe"]`, the active cluster at `["*"]`, and **the same cloud resource is linked across clusters
-by a deterministic `crossplane.io/external-name`**. `functions/gslb-monitoring/main.k` reads the
-local k8gb `Gslb.status` (`serviceHealth`, `healthyRecords` vs `exposedIps`) to compute
-`status.gslb.recommendedPolicy` = `"*"` when healthy+active else `"Observe"`; when
-`autoApplyRecommendedPolicy: true`, `functions/infrastructure/main.k` stamps that onto the managed
-resources. There is **no shared claim and no replication** — every cluster holds its own copy of
-the XR and only the policy differs.
+`configuration-k8gb-bluegreen` runs the same composite resource on every cluster. The standbys only
+observe, the active cluster manages, and **all clusters refer to the same cloud resource by a
+deterministic `crossplane.io/external-name`**. Which cluster is active follows from the status of
+the local k8gb `Gslb`. Nothing is replicated between the clusters: each has its own copy, and only
+the policy differs.
 
-`configuration-resilient-ctp` keeps that "standing copy on every CP, flip the policy" model and
-generalizes it in three ways:
+This package keeps that model and generalizes it in three ways:
 
-- the **arbitrary** workload package is decoupled from the resilience logic (it no longer has to be
-  the same composition that computes the policy);
-- the leadership signal is **two-factor** (k8gb GSLB **plus** a cross-CP heartbeat ledger), for
-  split-brain safety and cross-provider reach; and
-- it works across **AWS / Azure / GCP** (and Alibaba later).
+- the workload's composition no longer has to contain the logic that decides;
+- the decision rests on **two signals**, k8gb and heartbeats that the control planes write for each
+  other, so it also works without k8gb;
+- it works across **AWS, Azure and GCP**.
 
 ## 3. Scope & non-goals
 
-**In scope**
-- Per-CP heartbeat write + peer/GSLB read.
-- Leadership election (single main) via the AND rule (§6) with failover + failback.
-- Publishing the leadership decision for consumption (convention path) and, later, patching foreign
-  MRs (fallback path).
+**In scope:** the heartbeats, the election with failover and failback, the published decision, and
+the optional installation of k8gb.
 
-**Non-goals**
-- Provisioning control planes (owned by `configuration-{aws,azure,gcp}-ctp`).
-- Installing itself (the ctp packages install `resilient-ctp` — in progress as of 2026-07-14).
+**Not in scope**
 
-**Note on k8gb:** installing k8gb is *optional* here (§4.1). It is not the primary responsibility of
-this package — the ctp packages are expected to own it eventually — but `resilient-ctp` can install
-it on demand so a control plane that lacks k8gb is still usable, and skip it when k8gb is present.
-- Replicating workload claims across control planes (explicitly out — model is standing copies).
-- Cross-cloud data replication of the workload's backing store.
+- Creating control planes. `configuration-aws-ctp`, `configuration-azure-ctp` and
+  `configuration-gcp-ctp` do that.
+- Copying composite resources from one control plane to another. Each has to get them in the same
+  way, for example by GitOps.
+- Replicating the data of a workload.
 
 ## 4. Deployment model
 
-```
-configuration-{aws,azure,gcp}-ctp   (per control plane)
-   └─ provisions EKS/AKS/GKE + UXP
-   └─ installs k8gb            (parameters.k8gb.enabled: "yes")
-   └─ installs resilient-ctp   (being added to the ctp packages)
+Each control plane of the set has
 
-resilient-ctp assumes: it runs on a ctp-built control plane with k8gb present.
-```
-
-The workload package (e.g. the rewritten `configuration-aws-s3`, §10) and a `ResilientControlPlane`
-XR (§8) are applied to **each** participating control plane.
+- this package and one `ResilientControlPlane` (§8);
+- the packages of the workload, for example `configuration-aws-s3` (§10), and their composite
+  resources, the same ones everywhere;
+- optionally k8gb. This package can install it (§4.1). A control plane made by one of the three
+  `ctp` configurations can already have one (`spec.parameters.k8gb.enabled: "yes"`).
 
 ### 4.1 Optional k8gb install (`spec.k8gb.install`)
 
-Because no ctp package installs k8gb yet (SPEC §12), `resilient-ctp` can install it — **opt-in and
-specifiable**:
-
 | Value | Behavior |
 |---|---|
-| `auto` (default) | Install k8gb **only if** the k8gb operator / `Gslb` CRD is **not detected** on the cluster; skip otherwise. Once this package has installed k8gb it keeps rendering it (sticky) so provider-helm never uninstalls it. |
-| `never` | Assume k8gb is already present; only consume its `Gslb` status. |
-| `always` | Always render the k8gb install resources. |
+| `auto` (default) | Installs k8gb **only if there is none yet**. The function asks Crossplane for the CRD `gslbs.k8gb.absa.oss`, which comes with k8gb. What the package has installed it keeps, so that provider-helm never uninstalls it. |
+| `never` | Installs nothing. Changed to this later, it uninstalls the k8gb that the package has installed, together with the CRD of the `Gslb`s. |
+| `always` | Installs k8gb without looking, even beside another one. |
 
-When installing, `resilient-ctp` ports the source package's `functions/k8gb-operator` logic to Python:
-an nginx-ingress `Release` and the k8gb operator `Release` (with `clusterGeoTag`,
-`extGslbClustersGeoTags`, `dnsZones`, `edgeDNSServers`, external-dns). Cluster external-IP discovery
-is done by exposing CoreDNS through a cloud LoadBalancer (`coredns.serviceType: LoadBalancer`), from
-which k8gb reads the addresses (`k8gb.io/address_discovery`) — there is **no** `k8gb.io/ip-source`
-init-ingress. This requires **`provider-helm`** as a package dependency. All k8gb parameters live under
-`spec.k8gb` (§8) and mirror the source `K8gbCluster` schema. Detection for `auto` uses an
-`Observe`-only probe of the k8gb `Gslb` CRD / operator Deployment.
+The installation is two Helm releases in the namespace `k8gb`, made by `provider-helm`:
+ingress-nginx, and the k8gb operator with CoreDNS and external-dns. ingress-nginx and CoreDNS get a
+Service of the type `LoadBalancer` each. k8gb takes the addresses of the cluster from that of
+CoreDNS. The other fields of `spec.k8gb` set the values of the chart; the geo tags come from
+`spec.identity` and `spec.members`.
+
+**external-dns always runs**, also without a `spec.k8gb.dnsProvider`. It then has the defaults of
+its chart, the provider `aws` and the domain `example.com`, and the k8gb chart refuses to install
+with another parent zone. So set `dnsProvider` whenever you set `dnsZones`. Only for `aws` can the
+package hand over credentials (`extdnsCredentialsSecretName`).
+
+**The `Gslb`** (`spec.gslb`):
+
+| | The package has installed k8gb | The k8gb is someone else's |
+|---|---|---|
+| `gslb.manage: true` (default) | It creates the `Gslb` once its k8gb is ready. | It creates none. The election goes by priority and heartbeats, and `status.reason` says why. |
+| `gslb.manage: false` | It reads the one that you have created for `gslb.hostname` in the namespace of the `ResilientControlPlane`. | The same. |
+
+Crossplane needs rights for `Gslb`s that it doesn't have by default, to create them as well as to
+read yours: [`examples/rbac-k8gb.yaml`](../examples/rbac-k8gb.yaml). The rights with which
+provider-helm installs the charts are in
+[`examples/providerconfig-helm.yaml`](../examples/providerconfig-helm.yaml).
 
 ## 5. The two signals
 
 | Signal | Source | Answers | Strength / weakness |
 |---|---|---|---|
-| **k8gb GSLB** | local `Gslb.status` | "Is my geo healthy / serving?" (and, in `failover` strategy, "am I THE active one?") | Globally-distributed DNS arbitration → partition-resistant. Cannot, by itself, enforce single-writer in `roundRobin`/`geoip` (all healthy clusters are "active"). |
-| **Heartbeat ledger** | one lightweight cloud resource **per CP**, tag/label `last-reconciliation-timestamp-utc` = **Unix epoch seconds** | "Which peers are alive, and what is their priority?" | Sole-writer per resource → no contention, fully declarative. Individually weak in a partition (an unreachable peer is *unknown*, not *dead*) — which is why it is ANDed with GSLB. |
+| **k8gb** | the `Gslb` for `spec.gslb.hostname` on this control plane | "Is my geo healthy, and does it get traffic?" | It sees the application, and the k8gb instances of all geos agree over DNS. With `roundRobin` and `geoip` every healthy geo gets traffic, so it can't choose a leader alone. |
+| **Heartbeats** | one small cloud resource **per member**, in the member's own cloud | "Which members are alive, and which one leads?" | Each has one writer, so there is no contention. One that can't be read says nothing: its member may be alive. |
 
-### 5.1 Heartbeat resource (per cloud, cheapest taggable/labelable)
+Without a `Gslb` the heartbeats and the priorities decide alone.
 
-| Cloud | Resource | Cost at rest | Notes |
-|---|---|---|---|
-| AWS | SSM Parameter (Standard) | free | tag `last-reconciliation-timestamp-utc` |
-| Azure | Resource Group | free | tag |
-| GCP | GCS Bucket (empty) | ~free | **label** read via `storage.get_bucket` (GCP label values forbid `:` → epoch seconds is portable) |
-| Alibaba (later) | OSS bucket (empty) | ~free | tag |
+### 5.1 The heartbeat
 
-- **Value encoding = Unix epoch UTC seconds** (pure digits) — valid as a tag *and* a GCP label, and
-  trivially comparable: `now - value > freshnessTTLSeconds ⇒ stale`.
-- **Naming = `recon-heartbeat-<id>`**, deterministic from the CP id.
-- **Write throttling:** the composition observes its **own** heartbeat resource and only bumps the
-  timestamp when the observed value is older than `writeThrottleSeconds`, to avoid a cloud write on
-  every reconcile poll.
-- **"Successful reconciliation"** = the `ResilientControlPlane` reconcile completed without error and
-  the CP could reach its own provider to write the heartbeat.
-- ⚠️ **To verify before finalizing each provider:** that the tag/label actually surfaces in
-  `status.atProvider` on an `Observe`-only MR. If a chosen type does not expose it, fall back to the
-  next candidate. Do not assume.
+| Cloud | Resource | Where the heartbeat is |
+|---|---|---|
+| AWS | SSM parameter of the tier Standard | tags |
+| Azure | resource group | tags |
+| GCP | Cloud Storage bucket, empty | labels |
+
+`alibaba` is a value of the API but isn't implemented: with it the function fails, and nothing is
+composed.
+
+- **The name is `recon-heartbeat-<id>`**, with the `id` of the member. The others find it by the
+  list of the members alone.
+- **It has three tags:** the time in seconds since the epoch under `heartbeat.livenessKey`
+  (`last-reconciliation-timestamp-utc` by default), the role under `resilient-role`, and the id
+  under `resilient-cp-id`. A label in GCP can't have a colon, so the time isn't written as a date.
+- **Not every run writes it.** The time stays until it is older than `writeThrottleSeconds`. A
+  change of the role is written at once.
+- **A heartbeat without a time that can be read** counts as one that can't be read.
 
 ### 5.2 Peer coordinates
 
-Each peer's heartbeat resource coordinates (`id`, `region`, `provider`, resource name) come from the
-**member list** (§8, `spec.members`). If the `ControlPlane` XRs are present locally (management-plane
-deployment or GitOps-replicated), the same fields may instead be auto-derived from `allControlPlanes`
-via `function-extra-resources` — the member list is simply the explicit carrier of that data and is
-the **default** so we never depend on `ControlPlane` XR visibility on a workload CP.
+Where the heartbeat of a peer is follows from `spec.members`: `id`, `provider` and `region`. Nothing
+compares the lists of two control planes, so give all of them the same one.
 
-## 6. Leadership decision (the AND rule)
+## 6. Leadership decision
 
-A control plane is the leader **iff both hold** (`election.decide`,
-`functions/resilientcontrolplane/election.py`). Being leader means its governed
-resources keep their author-declared `managementPolicies` (§9 — NOT escalated to
-`["*"]`); peers reduce each governed resource to the passive policy (default
-`["Observe"]`):
+Crossplane runs the function about once a minute, and usually also when one of the composed
+resources has changed. It decides anew each time (`decide` in
+[`functions/resilientcontrolplane/election.go`](../functions/resilientcontrolplane/election.go)). A
+control plane leads if **all three** hold:
 
-1. **Self is GSLB-eligible** — the local `Gslb.status` reports this geo **healthy AND active**
-   (`self_eligible = gslb.healthy and gslb.active`). This CP's own liveness is implicitly fresh (it
-   is the one reconciling). **and**
-2. **No higher-priority peer blocks.** Each higher-priority peer is judged from **its own heartbeat
-   alone** — there is no per-peer GSLB-geo lookup. A higher peer `A` **blocks** unless we can
-   positively conclude it is not leading, via this single predicate over `A`'s heartbeat:
+1. **Its geo is eligible.** If there is a `Gslb`, k8gb calls every hostname in it healthy here, and
+   its DNS answers for `spec.gslb.hostname` include this geo. Without a `Gslb` this always holds.
+2. **No other member is in its way**, by what that member's heartbeat says:
 
-   | `A`'s heartbeat state | Outcome |
-   |---|---|
-   | **unreadable** (missing perms / partition / read error) | **blocks** — fail-safe: never promote on our own blindness |
-   | **readable + stale** (older than `freshnessTTLSeconds`) | does **not** block — `A` is down |
-   | **readable + fresh + `role == leader`** | **blocks** — `A` still advertises leadership; its intact heartbeat is the independent partition tie-breaker |
-   | **readable + fresh + `role != leader`** | **blocks**, UNLESS this CP is the **sole GSLB-active geo under `failover` strategy** (`gslb_active_failover`) — then `A` has stepped down for an app-health failover and we may promote (the #29 relaxation). The `role == leader` case above is evaluated first, so a still-leading higher peer blocks even in this mode. |
+   | Heartbeat of the other member | It has a lower priority number, so it comes first | It has a higher number |
+   |---|---|---|
+   | older than `freshnessTTLSeconds`: it is dead | not in the way | not in the way |
+   | alive as `leader` | **in the way, always** | **in the way**, until it has stepped down |
+   | alive as `standby` | **in the way**, except under `failover` (below) | not in the way |
+   | can't be read | **in the way**, except under `failover` (below) | not in the way |
 
-Otherwise: **stay `["Observe"]`.** The `gslb_active_failover` relaxation is the ONLY thing that lets a
-fresh, stepped-down higher peer be passed; in permissive / no-GSLB / `roundRobin` / `geoip` a fresh
-higher peer always holds a lower one, role-agnostic. Promotion into a gap left by a down/stepped-down
-higher peer is further gated by the two-phase handoff and failover hysteresis (§7).
+3. **It has waited long enough** (§7), unless it leads already.
 
-**Invariants**
-- **Never fail open.** Any ambiguity ⇒ `["Observe"]`.
-- **At most one `["*"]` owner** at any time (enforced by priority + the handoff protocol, §7).
-- Priority is total and configured (`spec.members[].priority`, lower = higher priority = preferred
-  primary).
+**The exception under `failover`:** there is a `Gslb`, `spec.gslb.strategy` is `failover`, and k8gb
+sends the traffic to this member's geo. Then a member that comes first is in the way only while it
+is alive as `leader`. k8gb prefers that member's geo, so if the traffic comes here, that one doesn't
+serve: its application is unhealthy and it has stepped down, or its region is down. With
+`heartbeat.read: directApi` a region that is down looks like a heartbeat that can't be read. Without
+this exception no other member could take over in these two cases. With `roundRobin` and `geoip`
+traffic says nothing about the others, so there is no exception.
 
-### 6.1 Strategy-dependence of the GSLB term
+A higher number that can't be read never holds a member back. Otherwise the preferred leader
+couldn't lead when a standby is gone.
 
-**Single management leader is invariant across ALL strategies.** The strategy only
-changes *how workload traffic is distributed* (data plane); it never permits more
-than one control plane at `["*"]`. "Active-active" is a data-plane property
-(multiple geos serve app traffic at once); it is NOT active-active management. All
-CPs receive the same XRs/claims, exactly one reconciles them as leader, the rest
-`Observe`. Two management leaders is split-brain and is never allowed. (See
-docs/DESIGN-NOTES.md §6.)
+`status.reason` says in words which of the three it was, and a change of the role is also an event.
 
-- **`failover` strategy (Tests 1–2):** GSLB yields exclusive activeness (one `primaryGeoTag`), so
-  term (1) already implies most of the exclusivity; priority+heartbeat break residual ties.
-- **`roundRobin`/`geoip` strategy (Test 3, active-active *traffic*):** GSLB marks *all* healthy geos
-  active for traffic, so term (1) degrades to a pure **health** check and **single-leader
-  exclusivity is carried entirely by priority + heartbeat**. The rule above is written to work
-  identically in both modes — still exactly one leader.
+**Where two can lead for a time all the same**
+
+- **A leader that is cut off from the clouds.** Its heartbeat expires and another member takes over,
+  but it can't read that, and its status goes on saying `leader`. When the connection is back, both
+  lead until they have read each other's heartbeats.
+- **Three or more members under `failover`.** When the preferred geo is unhealthy, k8gb sends the
+  traffic to all other healthy geos. Two of these members can then take over at about the same time.
+- **A control plane that was away while it waited to take over, or as an interim leader with a
+  hysteresis longer than `freshnessTTLSeconds`.** It can lead in its first run after that, on what
+  it had read before.
+- **Times that are too short**, see `freshnessTTLSeconds` and `hysteresisPeriods` in the API.
+
+### 6.1 What the strategy changes
+
+**There is one leader with every strategy.** The strategy says how k8gb spreads the *traffic* of the
+application, never how many control planes manage the shared resources. "Active-active" means that
+several geos serve traffic. See [`DESIGN-NOTES.md`](./DESIGN-NOTES.md) §6.
+
+- **`failover`:** k8gb sends the traffic to the primary geo while it is healthy. In the `Gslb` that
+  the package creates, that is the geo of the member with the lowest priority number, so k8gb and
+  the election prefer the same member. In one of your own, choose the same. The exception above
+  applies.
+- **`roundRobin`, `geoip`:** every healthy geo gets traffic. The first condition is then only a
+  check of this geo's own health, and the priorities and the heartbeats alone choose the leader.
 
 ## 7. Failover & failback
 
-- **Failover** (owner dies): its heartbeat goes stale and/or GSLB marks its geo unhealthy → the
-  next-priority CP satisfies the AND rule and promotes to `["*"]`.
-- **Failback** (higher-priority owner recovers): **automatic, with hysteresis** — the recovered peer
-  must be GSLB-healthy **and** heartbeat-fresh for `failback.hysteresisPeriods` consecutive periods
-  before a handoff is initiated (anti-flap).
-- **Two-phase handoff (guarantees ≤1 owner):**
-  1. Current owner observes a healthy higher-priority peer → **demotes to `["Observe"]`** and records
-     the demotion in its status/heartbeat.
-  2. The higher-priority peer observes the demotion (owner at `Observe` / released) → **promotes to
-     `["*"]`.**
-  A brief *both-Observe* window is acceptable (safe); a *both-`*`* window is not and is prevented by
-  requiring the release to be observed before promotion.
+**Failover.** The leader dies and its heartbeat expires, or its geo is unhealthy and it steps down,
+which its heartbeat says at once. The next member becomes a candidate and waits for
+`failback.hysteresisPeriods` × `heartbeat.writeThrottleSeconds`, 180 seconds by default. If the
+first one comes back in that time, the wait ends, and starts from the beginning the next time.
 
-## 8. API — `ResilientControlPlane` XR
+**Failback** is automatic. The member with the lowest number comes back:
+
+1. It sees that another one leads, stays `standby` and writes its heartbeat.
+2. The interim leader reads that the first one is alive, steps down and writes that into its own
+   heartbeat.
+3. The first one reads that and waits until it can have read all the others once more: the poll
+   interval of their heartbeats plus 30 seconds, 90 seconds by default. With `directApi` it doesn't
+   have to wait.
+4. It leads.
+
+Between the steps 2 and 4 nobody leads. That is intended: a time without a leader does less harm
+than one with two. A new set gets its first leader after the wait of step 3 too.
+
+A leader doesn't wait again as long as its own heartbeat is recent. If its control plane was away
+for longer, it goes through the wait as the others do.
+
+**How long it takes with the default times.** Calculated from the parts below, and checked with a
+simulation that runs the function's election, not measured on real clusters:
+
+| Part | Seconds |
+|---|---|
+| Age of the leader's last heartbeat when it dies: `writeThrottleSeconds`, until the next run of the function, and until the provider has written it | 0–136 |
+| Until it expires | 44–180 |
+| Until the next run of the function on the standby | 0–66 |
+| Hysteresis | 180 |
+| Until the next run of the function | 0–66 |
+| **Failover: from the death of the leader to the next one** | **about 4 to 8 minutes, mostly 6** |
+| **Failback: from the first run of the returning member until it leads** | **about 2 to 6 minutes**, of which nobody leads for 1 to 5 |
+| **A new set: until the first leader** | **about 2 minutes**, up to 3.5 |
+
+`heartbeat.read: directApi` shortens the failback to at most about 2 minutes, but not this failover:
+the age of a heartbeat counts from the time written in it, whoever reads it.
+
+## 8. API — `ResilientControlPlane`
 
 ```yaml
 apiVersion: resilient.platform.upbound.io/v1alpha1
-kind: ResilientControlPlane            # Namespaced (Crossplane v2)
+kind: ResilientControlPlane            # namespaced, one per namespace
 metadata:
   name: my-set-member
   namespace: default
 spec:
-  identity:
-    id: ctp-us-east-1                  # this CP's id (matches its ControlPlane id)
-    provider: aws                      # aws | azure | gcp | alibaba
+  providerConfigName: default          # for the heartbeats, in this namespace
+  identity:                            # which member this control plane is
+    id: ctp-us-east-1
+    provider: aws                      # aws | azure | gcp
     region: us-east-1
-    geoTag: us
-    priority: 1                        # lower = higher priority (preferred primary)
-  members:                             # explicit membership (default mechanism)
-    - { id: ctp-us-east-1, provider: aws,   region: us-east-1, geoTag: us, priority: 1 }
-    - { id: ctp-us-west-2, provider: aws,   region: us-west-2, geoTag: us, priority: 2 }
+    geoTag: us-east                    # a different one for each member
+    priority: 1                        # the lowest number is the preferred leader
+  members:                             # all of them, the same list everywhere
+    - { id: ctp-us-east-1, provider: aws, region: us-east-1, geoTag: us-east, priority: 1 }
+    - { id: ctp-us-west-2, provider: aws, region: us-west-2, geoTag: us-west, priority: 2 }
   gslb:
-    hostname: app.cloud.example.com    # the GSLB record whose health is watched
+    hostname: app.cloud.example.com
     strategy: failover                 # failover | roundRobin | geoip
-  k8gb:                                # optional install (§4.1)
-    install: auto                      # XRD default is `auto`
-                                       # auto (default) | never | always
+    manage: true                       # false: read a Gslb of your own
+    ingressClassName: nginx
+    backendServiceName: app
+  k8gb:                                # §4.1
+    install: auto                      # auto | never | always
     version: v0.15.0
+    dnsProvider: aws
     dnsZones:
       - { parentZone: example.com, loadBalancedZone: cloud.example.com, negTTL: 30 }
     edgeDNSServers: ["1.1.1.1"]
     logLevel: info
-    # clusterGeoTag / extGslbClustersGeoTags are derived from spec.identity.geoTag + spec.members
+    helmProviderConfigName: default
   heartbeat:
+    read: mr                           # mr | directApi, §11
     livenessKey: last-reconciliation-timestamp-utc
     freshnessTTLSeconds: 180
     writeThrottleSeconds: 60
-    # resource type is derived from identity.provider
-  policyControl:
-    mode: convention                   # convention (default) | patch | both
-    managedResourceSelector:           # only used in patch/both mode
-      matchLabels: { resilient.crossplane.io/managed: "true" }
   failback:
-    automatic: true
     hysteresisPeriods: 3
+```
+
+Apart from `k8gb.dnsProvider`, the optional fields have their defaults here. What the function
+writes, on a leader without a `Gslb`:
+
+```yaml
 status:
-  role: leader | standby
-  managementPolicy: ["*"]              # THE published decision (convention contract, §9)
-  reason: "GSLB healthy, self fresh, no higher-priority peer alive"
+  role: leader                         # leader | standby
+  managementPolicy: ["*"]              # ["*"] | ["Observe"]
+  reason: GSLB healthy+active and no higher-priority peer blocking
   gslb: { healthy: true, isActiveForGeo: true }
   peers:
     - { id: ctp-us-west-2, ageSeconds: 42, fresh: true, gslbHealthy: true, definitivelyDown: false }
-  lastHandoffTime: "2026-07-14T20:00:00Z"
-  conditions: [...]
+  selfHeartbeatEpoch: 1800000000
+  promotionCandidateSince: ""
+  lastHandoffTime: "2027-01-15T08:00:00Z"
 ```
 
-## 9. Policy-toggle mechanisms
+- **One per namespace.** The composed objects have fixed names (`heartbeat-self`,
+  `heartbeat-peer-<id>`, `k8gb-operator` and others), so a second `ResilientControlPlane` in the
+  namespace never becomes Synced. The function writes `status.role` for it all the same.
+- **The status is written before anything is ready.** `status.role` doesn't say that the heartbeat
+  has reached the cloud.
+- **Fields without an effect:** the function doesn't read `policyControl` and `failback.automatic`.
 
-### 9.0 Recommended: `function-management-policies` (the drop-in function)
+## 9. How other compositions follow the decision
 
-The **recommended integration** is the standalone
-[`function-management-policies`](https://github.com/upbound/function-management-policies)
-Composition Function. Add it **late** in any composition's pipeline (after the
-resource-composing functions, alongside `function-auto-ready`) and that
-composition becomes resilience-aware with **no embedded logic**:
+### 9.0 `function-management-policies`
 
-- It fetches the local `ResilientControlPlane` itself (via a required-resources
-  requirement) and reads `status.role`.
-- **Leader:** leaves each composed MR's `managementPolicies` untouched, honoring
-  the composition author's intent **per resource** (`[Create,Update,Observe]`
-  omitting Delete, `["*"]`, `["Observe"]`, … — each preserved granularly).
-- **Standby / unresolved:** reduces each governed MR to the passive policy
-  (default `["Observe"]`). Fail-safe; never fails open.
-- Per-resource intent is **auto-restored on promotion** (the composer re-declares
-  it each reconcile; the function only overrides while standby) — no stateful
-  memory, and no need for the workload to consult `status.managementPolicy`
-  itself.
+Add the function `xpkg.upbound.io/upbound/function-management-policies` to the pipeline of a
+composition, after the functions that compose resources. The composition needs no logic of its own:
 
-This supersedes the hand-rolled convention in §9.1 for new work; §9.1/§9.2 are
-retained as background. `configuration-aws-s3` uses this function.
+- It gets the `ResilientControlPlane` in the namespace of the composite resource from Crossplane,
+  and reads `status.role`. Its input can name another one.
+- **Leader:** it leaves the `managementPolicies` of each resource as the composition has set them.
+- **Standby, or no role known:** it replaces them with the passive policy, `["Observe"]` by default.
+- It does so for every composed resource that has `spec.managementPolicies`, or for those that its
+  input selects by labels. So set the field on each resource that has to follow.
+- There is nothing to restore when a standby takes over: the composition sets its policies in every
+  run.
 
-### 9.1 Convention path (superseded by §9.0; kept for background)
-`resilient-ctp` publishes the decision at **`ResilientControlPlane.status.managementPolicy`**. A
-**resilience-aware** workload package fetches that XR via `function-extra-resources` and applies the
-value to its own managed resources' `spec.managementPolicies`. Clean ownership; the workload package
-stays the sole writer of its MRs. This is exactly the `GlobalApp`→GSLB-status consumption pattern,
-with `resilient-ctp` as the producer.
+The type `ResilientControlPlane` has to be installed: without it the whole pipeline of the
+composition fails.
 
-**Convention contract:** consumers read `status.managementPolicy` (a string array, `["*"]` or
-`["Observe"]`) of the `ResilientControlPlane` in their namespace and set their MRs' management
-policies from it. When absent/unknown, consumers default to `["Observe"]` (fail safe).
+### 9.1 Reading the status yourself
 
-### 9.2 Patch fallback (later; for unmodified/arbitrary packages)
-`resilient-ctp` selects MRs by `policyControl.managedResourceSelector` and patches
-`spec.managementPolicies` directly, regardless of owning composite. Enables truly unmodified
-third-party packages at the cost of coexisting with the owner's server-side-apply field manager.
-Deferred to a later phase; requires an imperative execution surface (a Crossplane v2 Operation or a
-small controller) since a pure composition cannot patch resources it does not compose.
+`status.managementPolicy` is the decision in the form of a list of policies, `["*"]` or
+`["Observe"]`. A composition can read it from the `ResilientControlPlane` in its namespace and set
+the policies itself. It has to fall back to `["Observe"]` when there is none.
+`function-management-policies` does all of that, and also keeps policies narrower than `["*"]` on
+the leader.
 
-## 10. Workload package for Test 1 — rewritten `configuration-aws-s3`
+### 9.2 Patching foreign resources (not implemented)
 
-The existing `configuration-aws-s3` is ~2 years old and unsuitable. It will be **rewritten as a
-Crossplane v2 package** that lets a user **claim a bucket XR in a region**, and made
-**resilience-aware** (consumes `ResilientControlPlane.status.managementPolicy` per §9.1). Two CPs
-each hold this XR with the **same deterministic `crossplane.io/external-name`** so both reference the
-**same S3 bucket**; leader manages, standby observes; failover flips the policy.
+`spec.policyControl` is meant for changing the `managementPolicies` of managed resources that belong
+to other composites, which the packages of a third party wouldn't have to know about. A composition
+can't change resources that it doesn't compose, so this needs something else to run it, such as an
+Operation of Crossplane v2 or a controller, and it has to get along with the field manager of the
+owner.
+
+## 10. Example of a workload: `configuration-aws-s3`
+
+[`configuration-aws-s3`](https://github.com/upbound/configuration-aws-s3) has a composite resource
+for one S3 bucket. Every control plane of the set has the same one. The name of the bucket is in its
+spec and becomes the `crossplane.io/external-name`, so all of them refer to **the same S3 bucket**.
+With `function-management-policies` in the pipeline the leader manages it, and the others observe
+it.
 
 ## 11. Credential / read-access model
 
-Per CP, to read a peer's heartbeat it needs, for the peer's cloud/region, read-only access to the
-peer's heartbeat resource. There are two read paths:
+Each control plane writes its own heartbeat through the provider of its cloud, with the
+`ProviderConfig` `spec.providerConfigName`. There are two ways to read those of the others
+(`heartbeat.read`):
 
-- **`heartbeat.read: mr` (default)** — a **provider package** + **ProviderConfig + credential** with
-  *read-tags* permission and an **`Observe` MR** pointed at the derived coordinates. Gated by the
-  provider observe-poll (`--poll=10m` default).
-- **`heartbeat.read: directApi`** — the composition **function pod** reads the peer's cloud API
-  directly (seconds-fresh). Needs read creds on the pod (pre-created Function + DeploymentRuntimeConfig;
-  see `examples/directapi-heartbeat.yaml`) and the cloud SDKs shipped in the function image.
+- **`mr` (default):** a managed resource for each peer with `managementPolicies: ["Observe"]`. It
+  needs a `ProviderConfig` for the peer's cloud, in the namespace of the `ResilientControlPlane`,
+  whose credentials may read the resource with its tags. The function sets how often the provider
+  reads it, with the annotation `crossplane.io/poll-interval`: a tenth of `freshnessTTLSeconds` −
+  `writeThrottleSeconds`, but between 1 and 10 minutes, so about once a minute with the default
+  times.
+- **`directApi`:** the function reads the tags from the cloud's API each time it runs, one request
+  for each peer. The managed resources stay, so their `ProviderConfig`s are still needed.
 
-### 11.1 directApi prerequisites (both are required)
+### 11.1 What `directApi` needs
 
-directApi does **not** work out of the box — two things must be in place before you flip
-`spec.heartbeat.read: directApi`:
+The **credentials on the Pod of the function**, and nothing else: the clients for the three clouds
+are part of it. [`examples/directapi-heartbeat.yaml`](../examples/directapi-heartbeat.yaml) sets
+them with a `DeploymentRuntimeConfig`, to which the `Function` of the package refers.
 
-1. **Vendored cloud SDKs in the function image.** `up project build` does **not** install
-   `functions/*/requirements.txt` third-party deps into the built image (Pylon #900), so the cloud
-   SDKs (`boto3` / `azure-*` / `google-cloud-storage`) must be **vendored** into the function tree
-   before building. Run **`hack/vendor-deps.sh`** — it pip-installs `requirements.txt` into
-   `functions/resilientcontrolplane/vendor/lib/pythonX.Y/site-packages`, which `main.py` appends to
-   `sys.path`. Re-run it (and keep the `sys.path` shim's python version aligned) whenever the embedded
-   runtime's python changes. Without vendoring, every direct read raises `ModuleNotFoundError →
-   CloudReadError → peer unreadable`, silently pinning every standby at `Observe` (fail-safe).
-2. **Read credentials mounted on the function pod.** Wired via a pre-created `Function` +
-   `DeploymentRuntimeConfig` — ship **`examples/directapi-heartbeat.yaml`**, which mounts the creds
-   (prefer ambient IRSA / Workload Identity; static keys as a mounted file, not env). The per-cloud
-   least-privilege permissions are in the table below.
+- **The `Function` can be there before the package or after it.** The package manager leaves its
+  `runtimeConfigRef` in place.
+- **Its digest has to be the one of the installed release**, and has to be changed with every
+  upgrade. The header of the file says how to look it up.
+- **Prefer an identity that the cloud gives the Pod** (IAM roles for service accounts, EKS Pod
+  Identity, Workload Identity in Azure and GKE) over static keys.
+- **The Pod has one identity per cloud**, so it can't read members in two AWS accounts or two Azure
+  subscriptions.
+- **Set `heartbeat.read: directApi` after that, not before.** Without credentials the heartbeats
+  can't be read, which can hold this member at standby (§6). The log of the function says why one
+  can't be read.
 
-The reader calls **exactly one tag/label read** per cloud (never reads the secret value):
-
-| Cloud | API call the function makes | Minimum permission |
+| Cloud | The one request | Permission that it needs |
 |---|---|---|
-| AWS | `ssm:ListTagsForResource` on `parameter/recon-heartbeat-*` | `ssm:ListTagsForResource` only (NOT `GetParameters`/`GetParameter`) |
-| Azure | `resource_groups.get(<rg>)` | `Microsoft.Resources/subscriptions/resourceGroups/read` (built-in **Reader**) + `AZURE_SUBSCRIPTION_ID` |
-| GCP | `storage.get_bucket(<bucket>)` | `storage.buckets.get` (**roles/storage.bucketViewer**) |
+| AWS | `ssm:ListTagsForResource` for the parameter `recon-heartbeat-<id>` | `ssm:ListTagsForResource` |
+| Azure | `GET` of the resource group | `Microsoft.Resources/subscriptions/resourceGroups/read` (in the role **Reader**), and the variable `AZURE_SUBSCRIPTION_ID` |
+| GCP | `GET` of the bucket's labels | `storage.buckets.get` (in `roles/storage.bucketViewer`) |
 
-| Scenario | Cross-CP read requirement |
-|---|---|
-| Test 1 — 2×AWS, same account | one AWS credential w/ `ssm:ListTagsForResource` on the heartbeat parameters; region per MR/member. Trivial. |
-| 2×AWS, different accounts | resource policy or shared read-only assumable role. |
-| Test 2/3 — cross-cloud | each CP holds *both/all* providers (mr) or the peer-cloud SDKs+creds (directApi), a **least-privilege** read cred scoped (by name convention) to the peer heartbeat resources only. |
+## 12. Dependencies and limits
 
-## 12. Assumptions, dependencies, risks
-
-- **A (target state):** ctp packages install k8gb and `resilient-ctp`; a workload CP has k8gb `Gslb`
-  status available.
-- **D (k8gb availability):** k8gb install is **not implemented in ANY ctp package yet** (confirmed
-  by the user 2026-07-14). `aws-ctp`'s `examples/controlplane/with-k8gb.yaml` shows a `k8gb.enabled`
-  knob, but the composition has no k8gb module; `azure-ctp`/`gcp-ctp` have 0 k8gb references. Because
-  `resilient-ctp` consumes the k8gb `Gslb` status, k8gb must exist on every test CP.
-  - **Resolution (chosen):** `resilient-ctp` **optionally installs k8gb itself** via
-    `spec.k8gb.install` (§4.1) — `auto` installs only when k8gb is absent, `always` forces it,
-    `never` assumes it exists. This removes the external blocker; no manual Helm step required.
-  - **Target (later):** move k8gb ownership into the ctp packages and default `spec.k8gb.install:
-    never`, retiring the built-in install.
-  - Adds a **`provider-helm`** dependency to this package.
-- **D:** cross-cloud read credentials (least-privilege) provisioned per CP.
-- **R1 (verify):** tag/label surfacing in `atProvider` on Observe per provider (§5.1).
-- **R2:** active-active geo-LB (k8gb `roundRobin`/`geoip`, 3 geo-tags) is **new work** — the source
-  package hard-codes the `failover` strategy and ships only a 2-cluster (`eu,us`) example.
-- **R3:** patch-fallback field-manager coexistence (deferred phase).
-- **Constraint:** author cannot run cloud e2e — all cloud provisioning/e2e is user-run.
+- **The package brings** the providers for the heartbeats of all three clouds (`provider-aws-ssm`,
+  `provider-family-azure`, `provider-gcp-storage`), `provider-helm` and `function-auto-ready`, in
+  the version ranges of [`upbound.yaml`](../upbound.yaml). All versions of the three cloud providers
+  in these ranges know `crossplane.io/poll-interval`.
+- **k8gb** is installed in the version `spec.k8gb.version`. The function reads and creates `Gslb`s
+  of the group `k8gb.absa.oss`. The newer group `k8gb.io` isn't read.
+- **The times assume** that Crossplane runs the function about once a minute, and that the providers
+  have a poll interval (`--poll`) below 20 minutes; the default is 10.
+- **The clocks** of the control planes have to agree within a few seconds: the age of a heartbeat is
+  the reader's time minus the writer's.
+- **The ids** have to be unique among all sets that share an AWS account and region or an Azure
+  subscription, and for GCP among all buckets of Cloud Storage.
 
 ## 13. Open items
-- Confirm heartbeat resource type per provider after R1 verification.
-- Decide patch-fallback execution surface (Operation vs controller) when that phase starts.
-- Membership auto-derivation from replicated `ControlPlane` XRs (GitOps) — future enhancement.
+
+See [`ROADMAP.md`](./ROADMAP.md).
 
 ---
 
-## 14. Validation — Test 1 result & operational learnings (2026-07-15)
+## 14. What was tried on real clusters
 
-**Test 1 PASSED end-to-end on real AWS.** Two EKS control planes provisioned by
-`configuration-aws-ctp` (us-east-1 priority 1, us-west-2 priority 2), each running
-`resilient-ctp` + `configuration-aws-s3`, sharing one S3 bucket:
+In July 2026, with the first versions of this package:
 
-Re-validated (2026-07-15) with `function-management-policies` and an **omit-Delete
-intent** (`[Create, Update, Observe]`) on the bucket:
+- **Two EKS clusters made by `configuration-aws-ctp`**, in us-east-1 (priority 1) and us-west-2
+  (priority 2), without k8gb, with one S3 bucket of `configuration-aws-s3` and the policies
+  `["Create", "Update", "Observe"]`, and an AWS provider that polled every 30 seconds. The first one
+  led and managed the bucket, the second one observed it. After the `ResilientControlPlane` of the
+  first had been paused, the second one took over, and the bucket had the same policies there. After
+  that had been undone, the first one led again. The bucket was there all the time. `e2e/` has the
+  steps.
+- **The same with k8gb:** a leader whose application was unhealthy, but whose control plane was
+  alive, stepped down, and the other one took over and gave the leadership back.
+- **Azure and GCP with k8gb and `directApi`:** a failover and the way back.
 
-- **Steady state:** us-east-1 = leader → bucket honors `[Create, Update, Observe]`
-  (**not** escalated to `["*"]`); us-west-2 = standby → `["Observe"]`, observes the
-  *same* bucket.
-- **Failover:** pausing the primary → its heartbeat goes stale → the standby
-  promotes and its bucket becomes `[Create, Update, Observe]` (same intent honored).
-- **Failback:** resuming the primary → it reclaims leader honoring
-  `[Create, Update, Observe]`; standby returns to `["Observe"]`. The bucket
-  survived the whole cycle and the intent was preserved throughout.
+The election, the times and the function itself have changed since, and these runs weren't repeated.
 
-### Learnings folded back into the design
+### What was learned
 
-1. **v2 namespaced MRs require `spec.providerConfigRef.kind`** (e.g. `ProviderConfig`).
-   Omitting it fails composition apply (`providerConfigRef.kind: Required value`) and
-   no MR is ever created. All composed MRs set it.
-2. **Do not write `status.conditions` from the function.** The live XRD rejects a
-   condition without `lastTransitionTime`; `function-auto-ready` owns the Ready
-   condition. (Offline `up test` render does not enforce this — the live apiserver does.)
-3. **Heartbeat freshness depends on the provider's *observe poll*, not on watches.**
-   There is no AWS→provider event stream, so upjet providers poll (default `--poll=10m`)
-   to detect drift. If the poll interval exceeds the freshness TTL, a peer's heartbeat
-   *always looks stale* → split-brain. **Architectural note:** globally lowering the
-   provider poll (what Test 1 does via a `DeploymentRuntimeConfig --poll=30s`) is **not a
-   realistic customer ask** (it multiplies API calls/cost across all that provider's MRs).
-   Preferred directions: a **per-MR `crossplane.io/poll-interval`** scoped to only the
-   heartbeat resources, or — better long term — observe peers via **provider-kubernetes**
-   (a watch-based Kubernetes heartbeat CR on each control plane) instead of cloud-tag
-   polling. Set `heartbeat.freshnessTTLSeconds` comfortably above the effective observe lag.
-
-   **⚠️ Changing the provider `--poll` can itself cause adverse behavior unless the
-   failover timers are re-aligned with it.** The safe relationship is
-   `freshnessTTLSeconds > poll + writeThrottleSeconds + margin`, and failover detection
-   latency ≈ `freshnessTTLSeconds`. Consequences:
-   - Leaving the **default `--poll=10m`** with a small TTL (e.g. 180s) → an alive peer's
-     observed age (up to ~`poll + writeThrottle` ≈ 660s) is almost always > TTL →
-     **near-permanent split-brain** (both promote). Confirmed live.
-   - **Raising** `--poll` without raising TTL → same false-down / split-brain.
-   - **Lowering** `--poll` (as Test 1 did) makes detection fast but multiplies API
-     calls/cost across *all* of that provider's MRs — not a realistic default.
-   - Regular users will not tune `--poll`. Therefore the cloud-resource heartbeat must be
-     treated as the **slow confirmation** term, and the fast, poll-independent failure
-     signal must come from **GSLB/k8gb health checks** or the **DNS heartbeat backend**
-     (freshness read directly in the function via public DNS, bounded by DNS TTL + function
-     reconcile, not provider poll). Do not design failover to depend on a tuned `--poll`.
-4. **Cross-package signal fetch:** the workload package reads the RCP's
-   `status.managementPolicy` via `function-extra-resources` with a **`Selector`,
-   `minMatch: 0`** (optional/fail-safe: absent RCP → `Observe`, never a fatal). A
-   `Reference` type makes it *required* and breaks the fail-safe path. The namespaced
-   composite must be fetched with the `namespace` field set.
-5. **Operational caveat (not a product bug):** repeatedly deleting/recreating a
-   Configuration can orphan its XRD's ownerReference, leaving a new revision unable to
-   "establish control" (config stuck `Healthy=False`, stale composition keeps running).
-   Bump image tags cleanly instead of churning; if hit, delete the orphaned XRD so the
-   healthy revision re-adopts it.
+1. **A namespaced managed resource needs `spec.providerConfigRef.kind`.** Without it the API server
+   refuses the resource. The function sets `ProviderConfig`.
+2. **The function writes no `status.conditions`.** The API server refuses a condition without a
+   `lastTransitionTime`, which a render doesn't show. `function-auto-ready` says when the composite
+   resource is Ready.
+3. **A heartbeat is only as fresh as the provider's last look at it.** The providers poll a resource
+   every 10 minutes by default, which is longer than a heartbeat lives: a living leader looked dead,
+   and two control planes led again and again. That is why the function sets a poll interval of its
+   own on the resources that observe the peers. The poll interval of the provider (`--poll`) needs
+   no change, and a shorter one makes no difference for them.
+4. **Don't delete a Configuration and create it again to change its version.** Its XRD can be left
+   with an owner that no longer exists, and the new revision can't take control of it: the
+   Configuration stays unhealthy, and the old composition goes on. Change the tag in `spec.package`
+   instead. If it has happened, deleting the left-over XRD lets the new revision create it again.
+   That also deletes every `ResilientControlPlane` on the control plane.

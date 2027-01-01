@@ -27,19 +27,36 @@ spec:
     package: xpkg.upbound.io/upbound/provider-gcp-storage
     version: '>=v3.0.0, <v4.0.0'
   description: |
-    Autonomous multi-control-plane failover/failback via Crossplane
-    managementPolicies. Installed on every control plane in a resilience set:
-    exactly one control plane is the management leader — its governed resources
-    keep their author-declared managementPolicies (not forced to ["*"]) — while
-    the others reduce to the passive policy (default ["Observe"]), with automatic
-    failover and failback driven by k8gb GSLB health plus a cross-CP heartbeat
-    ledger. Implemented with a Python composition function.
+    Crossplane v2 configuration that elects one leader among several control
+    planes that hold the same resources, with automatic failover and failback. It
+    goes by heartbeats that the control planes write to AWS, Azure or GCP, and
+    optionally by the health that k8gb reports. The result is in status.role of a
+    ResilientControlPlane. Compositions with function-management-policies in their
+    pipeline follow it: the leader manages the shared resources, the others only
+    observe them.
   license: Apache-2.0
   maintainer: Upbound <support@upbound.io>
   readme: |
     # configuration-resilient-ctp
+    Elects one leader among several control planes that hold the same resources.
+    When the leader fails, another control plane takes over, by default 4 to 8
+    minutes later, and when the first one comes back, it leads again. The package
+    only decides: the role is in status.role of the ResilientControlPlane. A
+    composition follows it with the function
+    xpkg.upbound.io/upbound/function-management-policies in its pipeline.
 
-    Generalizes the configuration-k8gb-bluegreen pattern into a reusable
-    resilience package. See docs/SPEC.md and docs/ROADMAP.md.
+    Prerequisites on every control plane of the set:
+    - Crossplane v2.0.3 or later.
+    - One ResilientControlPlane, with the same list of members everywhere. A
+      namespace can have only one.
+    - In its namespace, a ProviderConfig for the cloud of each member (AWS, Azure
+      or GCP). Its credentials may write this member's heartbeat and read those of
+      the others: an SSM parameter, a resource group or a Cloud Storage bucket.
+    - For k8gb, which is installed by default if there is none: rights for
+      provider-helm and for Crossplane (examples/providerconfig-helm.yaml and
+      examples/rbac-k8gb.yaml), load balancers, and a DNS zone that can delegate to
+      it. Without k8gb, set spec.k8gb.install to never.
+
+    The package brings the providers of all three clouds and provider-helm.
   repository: xpkg.upbound.io/upbound/configuration-resilient-ctp
   source: github.com/upbound/configuration-resilient-ctp

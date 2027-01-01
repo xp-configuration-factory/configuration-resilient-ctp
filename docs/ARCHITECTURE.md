@@ -1,10 +1,10 @@
-# Architecture & Test 1 topology
+# Architecture
 
-> An interactive hand-drawn version is available on Excalidraw:
-> https://excalidraw.com/#json=neYLJYL1foN4_Mw4GwxNG,L4z_l6trtnmq-a78qkEa9g
-> (open it and use *Export image* to save PNG/SVG into `docs/assets/`).
+A set of two control planes in AWS that share one S3 bucket: the one that was run on
+real clusters, see [`SPEC.md`](./SPEC.md) §14. The same topology
+[as an interactive drawing](https://excalidraw.com/#json=neYLJYL1foN4_Mw4GwxNG,L4z_l6trtnmq-a78qkEa9g).
 
-## Topology (Test 1: 2× AWS)
+## Topology
 
 ```mermaid
 flowchart TB
@@ -15,22 +15,48 @@ flowchart TB
     direction LR
     cpa["Control Plane A — EKS us-east-1<br/>priority 1 · LEADER<br/>honors each MR's intended policy<br/>(e.g. [Create,Update,Observe])"]
     cpb["Control Plane B — EKS us-west-2<br/>priority 2 · STANDBY<br/>reduced to ['Observe']"]
-    cpa <-->|"heartbeat ledger<br/>(SSM tag, epoch seconds)"| cpb
+    cpa <-->|"heartbeats<br/>(SSM tags, epoch seconds)"| cpb
   end
   cpa -->|"manages (intended policy)"| bkt[("Shared S3 bucket<br/>same external-name")]
   cpb -.->|observes| bkt
 ```
 
-## Leadership decision (AND rule)
+The management plane is only one way to get the control planes. Once they are there, the
+set doesn't need it.
 
-A control plane is the **leader iff**: GSLB-healthy **and** its own heartbeat is
-fresh **and** no higher-priority peer is alive (readable + fresh). Any ambiguity
-→ treated as **not leader** (never fail open). resilient-ctp decides *leadership*;
-the effective write-scope is applied by `function-management-policies`: on the
-leader each managed resource keeps its **intended** `managementPolicies`; on
-standbys they are reduced to `['Observe']`.
+## On one control plane
+
+```mermaid
+flowchart LR
+  rcp["ResilientControlPlane"] --> fn["function of this package<br/>decides who leads"]
+  fn -->|status.role| rcp
+  fn --> self["own heartbeat<br/>['*']"]
+  fn --> peer["heartbeat of each peer<br/>['Observe']"]
+  fn -->|optional| k8gb["k8gb and its Gslb"]
+  peer -.->|time and role| fn
+  k8gb -.->|health of this geo| fn
+  rcp -.->|status.role| fmp["function-management-policies<br/>in the pipeline of the workload"]
+  fmp --> mr["managed resources of the workload"]
+```
+
+## Leadership decision
+
+A control plane leads when k8gb calls its geo healthy and active (if there is a `Gslb`),
+no other member is in its way, and it has waited long enough. In the way is:
+
+- a member with a lower priority number that is alive, or whose heartbeat can't be read.
+  Under `gslb.strategy: failover`, while k8gb sends the traffic to this geo, only one that
+  is alive as `leader`;
+- a member with a higher number that is alive as `leader`, until it has stepped down.
+
+[`SPEC.md`](./SPEC.md) §6 has the whole rule. The package only decides. What a standby may
+do with a resource is the job of `function-management-policies`: on the leader each managed
+resource keeps the `managementPolicies` of its composition, on a standby they are
+`['Observe']`.
 
 ## Failover & failback sequence
+
+Without a `Gslb`. The times are those of the defaults, see [`SPEC.md`](./SPEC.md) §7.
 
 ```mermaid
 sequenceDiagram
@@ -40,15 +66,13 @@ sequenceDiagram
   Note over A,B: Steady state
   A->>S3: manage (intended policy, e.g. [Create,Update,Observe])
   B-->>S3: observe ['Observe']
-  Note over A: Outage — heartbeat stops updating
-  B->>B: peer A heartbeat age > TTL, then hysteresis window
-  B->>S3: promote → manage (intended policy) (takes over same bucket)
-  Note over A: Recovers — resumes heartbeating
-  B->>B: sees A fresh (higher priority) → two-phase handoff
-  B-->>S3: demote → observe
-  A->>S3: reclaim → manage (intended policy)
+  Note over A: Outage — the heartbeat is no longer renewed
+  B->>B: heartbeat of A older than 180 s: A is dead
+  B->>B: wait 180 s (hysteresis)
+  B->>S3: lead: manage the same bucket (intended policy)
+  Note over A: Back — writes its heartbeat again, as standby
+  B->>B: A is alive and comes first: step down
+  B-->>S3: observe ['Observe']
+  A->>A: B has stepped down: wait 90 s, to read all heartbeats again
+  A->>S3: lead: manage the same bucket (intended policy)
 ```
-
-See [`SPEC.md`](./SPEC.md) §14 for the validated Test 1 results and operational
-learnings (provider observe-poll vs freshness-TTL, `providerConfigRef.kind`,
-fail-safe extra-resources fetch).

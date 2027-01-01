@@ -1,8 +1,9 @@
 # Design Notes
 
 Answers to recurring design questions about how `configuration-resilient-ctp`
-and [`function-management-policies`](https://github.com/upbound/function-management-policies)
-relate, what they govern, and where the honest boundaries are. Complements
+and `function-management-policies`
+(`xpkg.upbound.io/upbound/function-management-policies`) relate, what they
+govern, and where the honest boundaries are. Complements
 [`SPEC.md`](./SPEC.md).
 
 ## 1. Decision and application are deliberately decoupled
@@ -23,17 +24,6 @@ The only coupling is: *"some resource carries a leader/standby verdict I can
 select."* That is intentionally loose. `function-management-policies` is **not**
 wedded to this controller — point its `resilientControlPlane` selector at any
 CR that carries an active/passive verdict and it behaves identically.
-
-### Relationship to `function-active-passive`
-
-Upbound's [`function-active-passive`](https://github.com/upbound/function-active-passive)
-is a parallel generalization of the k8gb-bluegreen behavior. Because our
-decision/application seam is so thin, the two are complementary rather than
-competing: `function-active-passive` (or any decision engine) can be the source
-of the active/passive verdict, and `function-management-policies` the applier
-that turns that verdict into per-resource `managementPolicies`. We have not
-integrated against it directly yet; the seam is a selector over a status field,
-so wiring one to the other is configuration, not code.
 
 ## 2. What gets governed — the selector and non-managed resources
 
@@ -87,7 +77,7 @@ function currently solves.
 ### A promising fix: ledger-based external-name propagation
 
 The resilience layer already maintains a **cross-control-plane channel** — the
-heartbeat ledger (a per-CP cloud-resource tag today, or the DNS-TXT backend).
+heartbeat ledger (a per-CP cloud-resource tag).
 That same channel can carry more than a timestamp:
 
 - the **leader publishes** the external-names it has resolved for the shared
@@ -109,33 +99,35 @@ remove the deterministic-external-name requirement for server-generated IDs.
 | Shared resource with author-set external-name | Handled — deterministic external-name in the composition |
 | Shared resource with server-generated external-name | **Open** — needs ledger-based external-name propagation (future) |
 
-## 5. Single-claim UX and where prerequisites are irreducible
+## 5. One object per control plane, and where prerequisites are irreducible
 
 The product goal is that an app team applies **one** `ResilientControlPlane`
-and nothing else. Everything *installable* is therefore handled by the package,
-idempotently:
+per control plane and nothing else. Everything *installable* is therefore handled
+by the package:
 
-- `provider-helm` and `provider-kubernetes` are package dependencies.
-- k8gb is auto-installed by the composition (`k8gb.install: auto`), gated by a
-  presence check so re-installs are no-ops.
+- The providers for the heartbeats and `provider-helm` are package dependencies.
+- k8gb is installed by the composition (`k8gb.install: auto`) if there is none
+  yet, which the function tells by the CRD `gslbs.k8gb.absa.oss`. What it has
+  installed it keeps composing, as provider-helm would uninstall it otherwise.
 - The composition creates the k8gb `Gslb` (`gslb.manage: true`). It is composed
   **directly** as a Crossplane v2 resource — v2 lets a composition manage any
-  Kubernetes resource, so no provider-kubernetes `Object` wrapper is needed
-  (this matches configuration-k8gb-bluegreen). Creation is gated on the k8gb
-  operator Release being `Ready`, so a `Gslb` is never applied before its CRD
-  exists.
+  Kubernetes resource, so no provider-kubernetes `Object` wrapper is needed.
+  Creation waits until the k8gb operator's Release is `Ready`, so a `Gslb` is
+  never applied before its CRD exists. On a k8gb of someone else the package
+  creates none: there you create the `Gslb`, and the function reads it
+  (`gslb.manage: false`).
 
-Two classes of prerequisite are genuinely irreducible and cannot live inside the
-claim:
+Two classes of prerequisite are genuinely irreducible and cannot live inside that
+one object:
 
-1. **External state** — a delegated DNS zone and cloud credentials. These live
-   outside any cluster; "bring a domain + creds" is the accepted minimum.
-2. **A one-time RBAC bootstrap** — provider-helm needs broad rights to install
-   k8gb's cluster-scoped resources, and the crossplane service account needs
-   rights on `k8gb.absa.oss/gslbs`. A Kubernetes package **cannot grant itself**
-   these (the API server's privilege-escalation guard forbids it — if it could,
-   it would be an exploit). So this bootstrap is applied once per control plane
-   by the platform/blueprint, shipped as `examples/providerconfig-helm.yaml` and
+1. **External state** — cloud credentials and, with k8gb, a DNS zone that can
+   delegate to it. These live outside any cluster.
+2. **A one-time RBAC bootstrap**, with k8gb — provider-helm needs broad rights to
+   install k8gb's cluster-scoped resources, and Crossplane needs rights on
+   `k8gb.absa.oss/gslbs`, also to read a `Gslb` of your own. A Kubernetes package
+   **cannot grant itself** these (the API server's privilege-escalation guard
+   forbids it). So this bootstrap is applied once per control plane by whoever
+   sets up the control planes, shipped as `examples/providerconfig-helm.yaml` and
    `examples/rbac-k8gb.yaml`. The intent is to fold it into the control-plane
    provisioning layer so operators never run it by hand either.
 
@@ -145,15 +137,20 @@ The `Gslb` is a non-managed resource, so — like other non-MR side effects
 resource. Only the shared managed resources are governed by the leader/standby
 policy.
 
-## 6. Single leader at all times — in EVERY scenario, EVERY strategy
+## 6. Single leader — in every topology, with every strategy
 
-**Invariant (non-negotiable): a resilience set has exactly ONE management leader
-at any instant.** Across every topology (2×AWS, AWS+Azure, tri-cloud) and every
-k8gb strategy (`failover`, `roundRobin`, `geoip`), exactly one control plane
-holds `managementPolicies: ["*"]` over the shared managed resources; all others
-are reduced to `["Observe"]`. Multiple standbys/followers are fine — they must
-**never** be promoted simultaneously. Two management leaders reconciling the same
-managed resources is the split-brain this entire design exists to prevent.
+**The goal: a resilience set never has more than one management leader.** Across
+every topology (2×AWS, AWS+Azure, tri-cloud) and every k8gb strategy (`failover`,
+`roundRobin`, `geoip`), at most one control plane manages the shared resources,
+with the `managementPolicies` that their compositions give them; all others are
+reduced to `["Observe"]`. Two management leaders reconciling the same managed
+resources is the split-brain this entire design exists to prevent. So when it has
+to choose, the election prefers a time without a leader to one with two: nobody
+leads during a failover, and for a few minutes of a failback.
+
+It can't be guaranteed at any instant: the control planes only see each other's
+heartbeats, which are always a little old. [`SPEC.md`](./SPEC.md) §6 lists the
+cases in which two can lead for a short time.
 
 **"Active-active" is a DATA-PLANE term, not a leadership term.** It is a common
 source of confusion, so state it plainly:
@@ -162,23 +159,35 @@ source of confusion, so state it plainly:
   at a time; `roundRobin`/`geoip` send it to *several geos simultaneously*. That
   simultaneous traffic distribution is what "active-active" means.
 - **Control-plane management.** Independent of the above. All CPs in the set
-  receive the same XRs/claims, but only the single leader reconciles them
-  (`["*"]`); followers hold `["Observe"]`.
+  have the same XRs, but only the single leader manages the resources behind
+  them; followers hold `["Observe"]`.
 
-So "active-active" = **1 management leader + 1..N followers, all receiving the
-same requests, with multiple geos serving app traffic**. It does NOT mean
-multiple management leaders — that is never permitted.
+So "active-active" = **1 management leader + 1..N followers, all with the same
+XRs, and multiple geos serving app traffic**. It does NOT mean multiple
+management leaders.
 
-**How the single leader is enforced.** Priority ordering + the two-factor rule.
-The higher-peer promotion gate (functions/…/election.py) blocks a lower-priority
-CP unless every higher-priority peer is positively not-leading: an *unreadable*
-higher peer holds it at standby (fail-safe — never promote on our own
-blindness); a fresh higher peer still advertising `role=leader` holds it (the
-independent heartbeat is the partition tie-breaker); only a stepped-down
-(`role=standby`) higher peer that GSLB has arbitrated away in `failover` mode, or
-a stale/dead higher peer, clears the gate. GSLB is the fast, poll-independent
-failure trigger; the cross-CP heartbeat is the slower confirmation term (see
-docs/SPEC.md §Gotchas on the provider observe-poll vs. freshness-TTL
-relationship). In `roundRobin`/`geoip` GSLB gives no exclusivity (all healthy
-geos are "active"), so leadership rests **entirely** on priority + heartbeat —
-still exactly one leader.
+**How the single leader is enforced.** By priorities, heartbeats and waiting
+(`functions/resilientcontrolplane/election.go`):
+
+- A peer with a **higher priority** holds a CP at standby while it is alive, and
+  also while its heartbeat can't be read: not to see a peer doesn't mean that it
+  is dead. Only a heartbeat that is too old does.
+- There is **one exception**, for `gslb.strategy: failover` while k8gb sends the
+  traffic to this CP's own geo. Then only a peer that is alive as `leader` holds
+  it back. One that is alive as `standby` has stepped down because its app is
+  unhealthy. One that can't be read may be in a region that is down; with
+  `heartbeat.read: directApi` that is how such a region looks. If either of them
+  held this CP back, no failover could complete in exactly the cases it is for.
+  The `leader` in a heartbeat still does, as it is the tie-breaker when only the
+  health checks between the geos are cut off.
+- A peer with a **lower priority** holds a CP back only while it is alive as
+  `leader`: it has to step down first. One that can't be read doesn't.
+- **Waiting** covers the time until the heartbeats have been read: the hysteresis
+  before a takeover, and a round of reading before the first member leads.
+
+In `roundRobin`/`geoip` GSLB gives no exclusivity (all healthy geos are
+"active"), so there the exception doesn't apply, and leadership rests
+**entirely** on priority + heartbeat.
+
+The heartbeats are read through the provider or by the function itself. What that
+means for the time a failover takes is in [`SPEC.md`](./SPEC.md) §7 and §11.
