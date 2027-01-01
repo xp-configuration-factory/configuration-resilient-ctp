@@ -47,8 +47,8 @@ func (d *directReader) readAll(ctx context.Context, members []member, h heartbea
 			slots <- struct{}{}
 			defer func() { <-slots }()
 			read, err := readWithin(ctx, h.readTimeout, d.cloud, m)
-			if _, ok := read[h.livenessKey]; err == nil && !ok {
-				err = errors.Errorf("it has no tag %s", h.livenessKey)
+			if err == nil {
+				_, err = timeOf(read, h)
 			}
 			if err != nil {
 				d.log.Info("Cannot read the heartbeat of a peer", "peer", m.id, "provider", m.provider,

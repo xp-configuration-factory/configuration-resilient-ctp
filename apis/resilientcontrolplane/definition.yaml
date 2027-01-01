@@ -523,12 +523,12 @@ spec:
                         Key of the tag, in GCP of the label, in which a
                         heartbeat has its time, in seconds since the epoch. It
                         has to be the same on every control plane of the set: a
-                        heartbeat without this key counts as one that can't be
-                        read. To be valid in every cloud, it starts with a
-                        lower-case letter and has only lower-case letters,
-                        digits and hyphens, at most 63. It must not be
-                        resilient-role or resilient-cp-id, the keys of the
-                        heartbeat's other two tags.
+                        heartbeat without this key, or with a value that is no
+                        such time, counts as one that can't be read. To be valid
+                        in every cloud, it starts with a lower-case letter and
+                        has only lower-case letters, digits and hyphens, at most
+                        63. It must not be resilient-role or resilient-cp-id,
+                        the keys of the heartbeat's other two tags.
                       default: last-reconciliation-timestamp-utc
                     freshnessTTLSeconds:
                       type: integer

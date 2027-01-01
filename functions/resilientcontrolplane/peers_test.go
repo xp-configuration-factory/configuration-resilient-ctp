@@ -19,9 +19,10 @@ func TestPeerOf(t *testing.T) {
 		"ClockIsAhead":    {map[string]string{"time": "1800000050"}, peer{readable: true, fresh: true, age: -50}},
 		"CannotBeRead":    {nil, peer{age: unknownAge}},
 		"WithoutTheTime":  {map[string]string{tagRole: roleLeader}, peer{age: unknownAge, role: roleLeader}},
-		"TimeIsNoNumber":  {map[string]string{"time": "yesterday", tagRole: roleLeader}, peer{readable: true, age: unknownAge, role: roleLeader}},
-		"TimeIsEmpty":     {map[string]string{"time": ""}, peer{readable: true, age: unknownAge}},
-		"TimeIsNegative":  {map[string]string{"time": "-5"}, peer{readable: true, age: now + 5}},
+		"TimeIsNoNumber":  {map[string]string{"time": "yesterday", tagRole: roleLeader}, peer{age: unknownAge, role: roleLeader}},
+		"TimeIsNan":       {map[string]string{"time": "nan"}, peer{age: unknownAge}},
+		"TimeIsEmpty":     {map[string]string{"time": ""}, peer{age: unknownAge}},
+		"TimeIsNegative":  {map[string]string{"time": "-5"}, peer{age: unknownAge}},
 		"KeyOfAnotherSet": {map[string]string{"other": "1799999990"}, peer{age: unknownAge}},
 	}
 	for name, tc := range cases {
@@ -36,10 +37,14 @@ func TestPeerOf(t *testing.T) {
 }
 
 // A time before 1970 is none, however long a heartbeat lasts.
-func TestPeerWithANegativeTime(t *testing.T) {
-	h := heartbeatParameters{livenessKey: "time", freshnessTTL: 2 * now}
-	if p := peerOf(member{}, map[string]string{"time": "-5"}, h, at(now)); p.fresh {
-		t.Errorf("want a dead peer, got %+v", p)
+func TestNegativeTime(t *testing.T) {
+	h := heartbeatParameters{livenessKey: "time", freshnessTTL: 2 * now, writeThrottle: 2 * now}
+	tags := map[string]string{"time": "-5", tagRole: roleLeader}
+	if p := peerOf(member{}, tags, h, at(now)); p.readable || p.fresh {
+		t.Errorf("want a peer that can't be read, got %+v", p)
+	}
+	if got := heartbeatEpoch(tags, h, roleLeader, at(now)); got != now {
+		t.Errorf("want this member to write the time %d, got %d", now, got)
 	}
 }
 

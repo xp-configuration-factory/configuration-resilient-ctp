@@ -373,6 +373,31 @@ func electionCases() []testCase {
 			},
 		},
 
+		// A heartbeat whose time is no number can't be read either. Its member may be
+		// alive and lead. The hysteresis is over, so nothing but the peer holds this
+		// member.
+		{
+			name: "higher-peer-without-a-number-for-its-time-holds", me: second, members: []member{first, second},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, "yesterday", "leader")},
+			want:     status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
+		},
+		{
+			name: "higher-peer-with-an-empty-time-holds-with-round-robin", me: second, members: []member{first, second},
+			spec:     object{"gslb": object{"strategy": "roundRobin"}},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, "", "leader")},
+			cluster:  userGslbs(serving()),
+			want:     status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
+		},
+		{
+			name: "higher-peer-without-a-number-for-its-time-yields-to-the-active-geo", me: second, members: []member{first, second},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, "yesterday", "leader")},
+			cluster:  userGslbs(serving()),
+			want:     status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
+		},
+
 		// --- The hysteresis before a takeover ---------------------------------
 
 		{

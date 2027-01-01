@@ -5,6 +5,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/crossplane/function-sdk-go/errors"
 )
 
 // The heartbeats are all that the control planes of a set know of each other.
@@ -43,14 +45,27 @@ type peer struct {
 // peerOf judges a member by the tags of its heartbeat, which are empty when it
 // couldn't be read.
 func peerOf(m member, tags map[string]string, h heartbeatParameters, now time.Time) peer {
-	timestamp, readable := tags[h.livenessKey]
-	p := peer{member: m, readable: readable, age: unknownAge, role: tags[tagRole]}
-	// A time that is no number counts as dead, not as one that can't be read.
-	if epoch := parseEpoch(timestamp); epoch != 0 {
+	p := peer{member: m, age: unknownAge, role: tags[tagRole]}
+	if epoch, err := timeOf(tags, h); err == nil {
+		p.readable = true
 		p.age = int(now.Unix()) - epoch
-		p.fresh = epoch > 0 && p.age <= h.freshnessTTL
+		p.fresh = p.age <= h.freshnessTTL
 	}
 	return p
+}
+
+// timeOf is the time in the tags of a heartbeat, in epoch seconds. The error says
+// why there is none.
+func timeOf(tags map[string]string, h heartbeatParameters) (int, error) {
+	text, ok := tags[h.livenessKey]
+	if !ok {
+		return 0, errors.Errorf("it has no tag %s", h.livenessKey)
+	}
+	epoch := parseEpoch(text)
+	if epoch <= 0 {
+		return 0, errors.Errorf("its tag %s has no time in epoch seconds: %q", h.livenessKey, text)
+	}
+	return epoch, nil
 }
 
 // heartbeatEpoch is the time for this member's own heartbeat, given its tags as
@@ -58,8 +73,8 @@ func peerOf(m member, tags map[string]string, h heartbeatParameters, now time.Ti
 // changes the resource, unless the role changes: peers have to see that at once.
 func heartbeatEpoch(own map[string]string, h heartbeatParameters, role string, now time.Time) int {
 	epoch := int(now.Unix())
-	last := parseEpoch(own[h.livenessKey])
-	if last != 0 && epoch-last < h.writeThrottle && own[tagRole] == role {
+	last, err := timeOf(own, h)
+	if err == nil && epoch-last < h.writeThrottle && own[tagRole] == role {
 		return last
 	}
 	return epoch

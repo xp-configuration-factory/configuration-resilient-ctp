@@ -306,6 +306,7 @@ func TestFailedRead(t *testing.T) {
 		"AWSHangs":           {inAWS, irsa, hangs, 1, "deadline exceeded"},
 		"AWSNoIdentity":      {inAWS, noIdentity(nil), answer(200, `{}`), 0, "credentials"},
 		"AWSWithoutTheTime":  {inAWS, irsa, func(w http.ResponseWriter, _ *http.Request) { ssmTags(w, obj{"other": "1"}) }, 1, "it has no tag time"},
+		"AWSTimeIsNoNumber":  {inAWS, irsa, func(w http.ResponseWriter, _ *http.Request) { ssmTags(w, obj{"time": "yesterday"}) }, 1, `its tag time has no time in epoch seconds: "yesterday"`},
 		"AzureMissing":       {inAzure, azureWorkloadIdentity, answer(404, `{"error":{"code":"ResourceGroupNotFound","message":"not found"}}`), 1, "ResourceGroupNotFound"},
 		"AzureForbidden":     {inAzure, azureWorkloadIdentity, answer(403, `{"error":{"code":"AuthorizationFailed","message":"no"}}`), 1, "AuthorizationFailed"},
 		"AzureNotRegistered": {inAzure, azureWorkloadIdentity, answer(409, `{"error":{"code":"MissingSubscriptionRegistration","message":"The subscription is not registered to use namespace 'Microsoft.Resources'."}}`), 1, "MissingSubscriptionRegistration"},
@@ -375,7 +376,7 @@ func (c *slowCloud) readTags(_ context.Context, m member) (map[string]string, er
 	if m.id == "broken" {
 		return nil, errors.New("broken")
 	}
-	return map[string]string{"time": m.id}, nil
+	return map[string]string{"time": "1800000000", tagID: m.id}, nil
 }
 
 // The clock in these cases is a fake one, so the times are exact.
@@ -419,7 +420,7 @@ func TestTimeLimits(t *testing.T) {
 					t.Errorf("want it to take %s, got %s", tc.took, took)
 				}
 				for i, m := range members {
-					if (got[i]["time"] == m.id) != tc.read {
+					if (got[i][tagID] == m.id) != tc.read {
 						t.Errorf("%s: want it read: %t, got %v", m.id, tc.read, got[i])
 					}
 				}
@@ -438,7 +439,7 @@ func TestTimeLimits(t *testing.T) {
 			members := []member{{id: "a"}, {id: "hangs"}, {id: "broken"}, {id: "b"}}
 			cloud := &slowCloud{after: map[string]time.Duration{"a": time.Second, "b": 2 * time.Second, "hangs": time.Minute}}
 			got := (&directReader{log: logging.NewNopLogger(), cloud: cloud}).readAll(t.Context(), members, h)
-			want := []map[string]string{{"time": "a"}, nil, nil, {"time": "b"}}
+			want := []map[string]string{{"time": "1800000000", tagID: "a"}, nil, nil, {"time": "1800000000", tagID: "b"}}
 			if diff := cmp.Diff(want, got); diff != "" {
 				t.Errorf("tags (-want +got):\n%s", diff)
 			}

@@ -27,7 +27,8 @@ a leader among the control planes of a set, and composes the heartbeats by which
   `installsK8gb`.
 - Crossplane calls the function again until what it asks for stays the same, and uses only the last response. To ask for a kind that
   the control plane doesn't have fails the whole pipeline, so the `Gslb`s are asked for only once their CRD is there.
-- A heartbeat that can't be read never means that its member is dead. The log of the function says why it can't be read.
+- A heartbeat that can't be read never means that its member is dead. One without a time in epoch seconds counts as one that can't be
+  read. With `directApi` the log of the function says why it can't be read.
 - A direct read is one request with one right in each cloud. `examples/directapi-heartbeat.yaml` lists them, and users give the
   function no others.
 - The defaults in `params.go` are also in the XRD. A test compares them.
