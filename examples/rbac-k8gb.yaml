@@ -1,7 +1,7 @@
 # One-time platform prerequisite (applied by the control-plane blueprint, NOT
 # by end users). Grants the Crossplane composite controller rights to manage the
-# k8gb Gslb (and external-dns DNSEndpoint) resources that the ResilientControlPlane
-# composition creates directly. Scoped to exactly those APIs — not cluster-admin.
+# k8gb Gslb that the ResilientControlPlane composition creates directly. Scoped to
+# exactly that API — not cluster-admin.
 #
 # It is needed with either value of gslb.manage:
 #   true   the composition creates the Gslb: all the verbs below.
@@ -19,7 +19,7 @@
 # Uses RBAC AGGREGATION (the documented Crossplane form): the aggregate label
 # folds these rules into Crossplane's primary ClusterRole, which is already
 # bound to the crossplane service account — so no separate ClusterRoleBinding is
-# needed and the grant stays scoped to exactly the k8gb/external-dns APIs.
+# needed and the grant stays scoped to exactly the Gslbs.
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -31,7 +31,4 @@ metadata:
 rules:
   - apiGroups: ["k8gb.absa.oss"]
     resources: ["gslbs", "gslbs/status"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["externaldns.k8s.io"]
-    resources: ["dnsendpoints", "dnsendpoints/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

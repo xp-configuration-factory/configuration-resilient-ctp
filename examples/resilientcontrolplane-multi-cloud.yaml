@@ -1,3 +1,17 @@
+# Three control planes in three clouds: AWS us-east-1 (primary), Azure westeurope
+# and GCP us-central1. Apply this manifest ON the us-east-1 control plane. On each
+# of the others apply the same one with the values of its entry in `members` in
+# `identity`. Not two of them on one control plane: a namespace can have only one
+# ResilientControlPlane.
+#
+# With roundRobin k8gb sends the traffic to every healthy geo. Still only one
+# control plane leads.
+#
+# Each control plane needs a ProviderConfig `default` for each of the three clouds
+# in this namespace: for its own heartbeat and to read those of the others. To
+# install k8gb it also needs providerconfig-helm.yaml and rbac-k8gb.yaml, a zone
+# in Route53 in place of example.com, and credentials for it (see
+# resilientcontrolplane-gslb.yaml).
 apiVersion: resilient.platform.upbound.io/v1alpha1
 kind: ResilientControlPlane
 metadata:
@@ -10,13 +24,13 @@ spec:
     id: ctp-us-east-1
     provider: aws
     region: us-east-1
-    geoTag: us
+    geoTag: us-east
     priority: 1
   members:
     - id: ctp-us-east-1
       provider: aws
       region: us-east-1
-      geoTag: us
+      geoTag: us-east
       priority: 1
     - id: ctp-westeurope
       provider: azure
@@ -26,7 +40,7 @@ spec:
     - id: ctp-us-central1
       provider: gcp
       region: us-central1
-      geoTag: us
+      geoTag: us-central
       priority: 3
   gslb:
     hostname: api.global.example.com
@@ -34,6 +48,7 @@ spec:
   k8gb:
     install: auto
     version: v0.15.0
+    dnsProvider: aws
     dnsZones:
       - parentZone: example.com
         loadBalancedZone: global.example.com
@@ -42,72 +57,11 @@ spec:
       - "1.1.1.1"
       - "8.8.8.8"
     logLevel: info
+  # The default times. What they mean is in resilientcontrolplane-simple.yaml.
   heartbeat:
     livenessKey: last-reconciliation-timestamp-utc
     freshnessTTLSeconds: 180
     writeThrottleSeconds: 60
-  policyControl:
-    mode: convention
-    managedResourceSelector:
-      matchLabels:
-        resilient.crossplane.io/managed: "true"
+  # A longer wait before a takeover than the default of 3: 5 x 60 = 300 seconds.
   failback:
-    automatic: true
-    hysteresisPeriods: 5
----
-apiVersion: resilient.platform.upbound.io/v1alpha1
-kind: ResilientControlPlane
-metadata:
-  name: ctp-westeurope
-  namespace: default
-  annotations:
-    resilient.platform.upbound.io/description: "Secondary control plane in Azure West Europe"
-spec:
-  identity:
-    id: ctp-westeurope
-    provider: azure
-    region: westeurope
-    geoTag: eu
-    priority: 2
-  members:
-    - id: ctp-us-east-1
-      provider: aws
-      region: us-east-1
-      geoTag: us
-      priority: 1
-    - id: ctp-westeurope
-      provider: azure
-      region: westeurope
-      geoTag: eu
-      priority: 2
-    - id: ctp-us-central1
-      provider: gcp
-      region: us-central1
-      geoTag: us
-      priority: 3
-  gslb:
-    hostname: api.global.example.com
-    strategy: roundRobin
-  k8gb:
-    install: auto
-    version: v0.15.0
-    dnsZones:
-      - parentZone: example.com
-        loadBalancedZone: global.example.com
-        negTTL: 30
-    edgeDNSServers:
-      - "1.1.1.1"
-      - "8.8.8.8"
-    logLevel: info
-  heartbeat:
-    livenessKey: last-reconciliation-timestamp-utc
-    freshnessTTLSeconds: 180
-    writeThrottleSeconds: 60
-  policyControl:
-    mode: convention
-    managedResourceSelector:
-      matchLabels:
-        resilient.crossplane.io/managed: "true"
-  failback:
-    automatic: true
     hysteresisPeriods: 5
