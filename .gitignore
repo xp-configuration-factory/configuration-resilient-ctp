@@ -221,5 +221,5 @@ __marimo__/
 _output/
 .up/
 
-# Vendored directApi cloud SDKs (Pylon #900 workaround) — regenerate with hack/vendor-deps.sh
-functions/resilientcontrolplane/vendor/
+# The function's binary, as go build writes it
+functions/resilientcontrolplane/resilientcontrolplane
