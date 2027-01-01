@@ -482,17 +482,23 @@ spec:
 
                         mr reads them through a managed resource that only
                         observes the heartbeat, so it sees what the provider
-                        read last. The providers read a resource every 10
-                        minutes by default (--poll). If freshnessTTLSeconds is
-                        shorter than that, as its default is, a member that is
-                        alive looks dead most of the time, and two members can
-                        lead at the same time. Set freshnessTTLSeconds well
-                        above the sum of the poll interval and
-                        writeThrottleSeconds, or shorten the poll interval of
-                        the provider.
+                        read last. The function sets how often that is, with
+                        the annotation crossplane.io/poll-interval on these
+                        resources: a tenth of freshnessTTLSeconds minus
+                        writeThrottleSeconds, but at least every 10 minutes and
+                        at most once a minute, as with the default times. The
+                        provider varies it at random by up to 5% of its own poll
+                        interval (--poll), 30 seconds by default. That interval
+                        needs no change, and still applies to all other
+                        resources. Below 20 minutes it is safe with every
+                        freshnessTTLSeconds. With a longer one the provider can
+                        stop reading the heartbeats, unless freshnessTTLSeconds
+                        minus writeThrottleSeconds is longer still. Keep it
+                        below 3 hours in any case.
 
                         directApi has the function read them from the cloud each
-                        time it runs, whatever the poll interval is. For that,
+                        time it runs. The observing resources are still there,
+                        and keep the provider's poll interval. For directApi,
                         the Pod of the function needs read access in the cloud
                         of every other member: ssm:ListTagsForResource in AWS;
                         read access to the resource group, and the variable
@@ -534,11 +540,21 @@ spec:
                         A short time makes a failover faster. One that is too
                         short makes a living member look dead, and then two can
                         lead at the same time. It has to be longer than
-                        writeThrottleSeconds plus about a minute, in which
-                        Crossplane runs the function again, and with read mr
-                        also plus the poll interval of the provider, 10 minutes
-                        by default. The default of 180 is long enough only for
-                        directApi or a shorter poll interval.
+                        writeThrottleSeconds plus about 80 seconds, in which
+                        Crossplane runs the function again and the provider
+                        writes the heartbeat.
+
+                        With read mr the time until the provider reads it comes
+                        on top. From writeThrottleSeconds plus 180 on, so 240
+                        with its default, a living member doesn't look dead as
+                        long as the providers reach the clouds. With the default
+                        of 180 it can, for less than a minute at a time. That is
+                        shorter than the wait before a takeover, see
+                        failback.hysteresisPeriods, so no other member takes
+                        over from it. Only the member with the lowest priority
+                        number doesn't wait: if it comes back in just that
+                        moment, both lead until the other one has read its
+                        heartbeat.
                       default: 180
                       minimum: 30
                     writeThrottleSeconds:

@@ -104,6 +104,8 @@ func compose(in *input, components []component, decorators []decorator) (*output
 const (
 	annotationResourceName = "crossplane.io/composition-resource-name"
 	annotationExternalName = "crossplane.io/external-name"
+	// annotationPollInterval is how often the provider reads this resource.
+	annotationPollInterval = "crossplane.io/poll-interval"
 )
 
 // toComposedResources converts models by composition resource name. Every

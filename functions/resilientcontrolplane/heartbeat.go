@@ -1,7 +1,9 @@
 package main
 
 import (
+	"maps"
 	"strconv"
+	"time"
 
 	"k8s.io/utils/ptr"
 
@@ -58,20 +60,45 @@ func (heartbeats) Build(in *input) (built, error) {
 			in.heartbeat.livenessKey: strconv.Itoa(in.heartbeatEpoch),
 			tagRole:                  in.decision.role,
 			tagID:                    in.identity.id,
-		}),
+		}, nil),
+	}
+	var often map[string]string
+	if !in.heartbeat.direct { // where the function reads them itself, nothing needs the provider's
+		often = map[string]string{annotationPollInterval: in.heartbeat.pollInterval().String()}
 	}
 	for _, m := range in.otherMembers() {
 		// Without tags of its own: they are only read.
-		models[peerHeartbeat(m)] = heartbeat(m, []string{"Observe"}, map[string]string{})
+		models[peerHeartbeat(m)] = heartbeat(m, []string{"Observe"}, map[string]string{}, often)
 	}
 	resources, err := toComposedResources(in, models)
 	return built{resources: resources}, err
 }
 
+// pollInterval is how often the provider reads the heartbeat of a peer, in place
+// of its own interval, 10 minutes by default. It is a tenth of what
+// writeThrottleSeconds leaves of freshnessTTLSeconds, within two limits:
+//
+//   - At least a minute. The provider adds a random time to it, up to 5% of its
+//     own interval in both directions, so 30 seconds by default. If the sum isn't
+//     positive, the provider never reads the heartbeat again.
+//   - At most 10 minutes, so that a change of the role is seen no later than with
+//     the provider's default.
+//
+// A tenth is also safe with a provider that polls more seldom than by default: its
+// interval fits into what is left, or no peer could look alive, and 5% of that
+// is half of a tenth. Only from 200 minutes on is 5% more than the upper limit.
+func (h heartbeatParameters) pollInterval() time.Duration {
+	left := time.Duration(h.freshnessTTL-h.writeThrottle) * time.Second
+	return min(max(left/10, time.Minute), 10*time.Minute).Truncate(time.Second)
+}
+
 // heartbeat is the resource in the cloud of a member. Its account, subscription
-// or project is the one of the ProviderConfig.
-func heartbeat(m member, policies []string, tags map[string]string) any {
-	metadata := &metav1.ObjectMeta{Annotations: &map[string]string{annotationExternalName: heartbeatName(m)}}
+// or project is the one of the ProviderConfig. It gets the annotations beside its
+// external name.
+func heartbeat(m member, policies []string, tags, annotations map[string]string) any {
+	all := map[string]string{annotationExternalName: heartbeatName(m)}
+	maps.Copy(all, annotations)
+	metadata := &metav1.ObjectMeta{Annotations: &all}
 	kind, name := ptr.To("ProviderConfig"), ptr.To(m.providerConfigName)
 	switch m.provider {
 	case providerAWS:

@@ -103,16 +103,14 @@ func toObject(model any) object {
 }
 
 // composed is a composed object with the whole spec. Its name is its composition
-// resource name too. externalName isn't expected if it is empty.
-func composed(apiVersion, kind, name, externalName string, spec object) object {
-	annotations := object{resourceNameAnnotation: name}
-	if externalName != "" {
-		annotations[externalNameAnnotation] = externalName
-	}
+// resource name too, and it has no other annotations than that and those given.
+func composed(apiVersion, kind, name string, annotations, spec object) object {
+	all := object{resourceNameAnnotation: name}
+	maps.Copy(all, annotations)
 	return object{
 		"apiVersion": apiVersion,
 		"kind":       kind,
-		"metadata":   object{"name": name, "namespace": namespace, "annotations": annotations},
+		"metadata":   object{"name": name, "namespace": namespace, "annotations": whole(all)},
 		"spec":       whole(spec),
 	}
 }
@@ -123,7 +121,12 @@ type heartbeat struct {
 	providerConfig string // "default" if empty
 	livenessKey    string // the default one if empty
 	epoch          any    // a string; a new time if nil
+	// pollInterval is how often the provider reads a peer's: the one for the
+	// default times if empty, and the provider's own if providersOwn.
+	pollInterval string
 }
+
+const providersOwn = "provider's own"
 
 // own is the heartbeat of the member itself, which it writes.
 func (h heartbeat) own(role string) object {
@@ -133,15 +136,23 @@ func (h heartbeat) own(role string) object {
 	if h.epoch == nil {
 		h.epoch = newEpochString
 	}
-	return h.composed(ownHeartbeatName, "*", heartbeatTags(h.owner, h.epoch, role, h.livenessKey))
+	return h.composed(ownHeartbeatName, "*", heartbeatTags(h.owner, h.epoch, role, h.livenessKey), nil)
 }
 
 // peer is the heartbeat of another member, which this one only observes.
 func (h heartbeat) peer() object {
-	return h.composed(fmt.Sprintf(peerHeartbeatName, h.owner.id), "Observe", object{})
+	var annotations object
+	switch h.pollInterval {
+	case "":
+		annotations = object{pollIntervalAnnotation: "1m0s"}
+	case providersOwn:
+	default:
+		annotations = object{pollIntervalAnnotation: h.pollInterval}
+	}
+	return h.composed(fmt.Sprintf(peerHeartbeatName, h.owner.id), "Observe", object{}, annotations)
 }
 
-func (h heartbeat) composed(name, policy string, tags object) object {
+func (h heartbeat) composed(name, policy string, tags, annotations object) object {
 	if h.providerConfig == "" {
 		h.providerConfig = "default"
 	}
@@ -174,7 +185,9 @@ func (h heartbeat) composed(name, policy string, tags object) object {
 	k := heartbeatKindOf(h.owner.provider)
 	// Not in the model, whose tags can't have an expression.
 	spec["forProvider"].(object)[k.tagsField] = tags
-	return composed(k.apiVersion, k.kind, name, "recon-heartbeat-"+h.owner.id, spec)
+	all := object{externalNameAnnotation: "recon-heartbeat-" + h.owner.id}
+	maps.Copy(all, annotations)
+	return composed(k.apiVersion, k.kind, name, all, spec)
 }
 
 // ownHeartbeat is the heartbeat of the member itself with the defaults and a new
@@ -191,7 +204,7 @@ func peerHeartbeats(peers ...member) []object {
 }
 
 func release(name string, chart helmv1beta1.ReleaseSpecForProviderChart, values object, providerConfig string) object {
-	return composed(releaseAPIVersion, releaseKind, name, "", toObject(helmv1beta1.ReleaseSpec{
+	return composed(releaseAPIVersion, releaseKind, name, nil, toObject(helmv1beta1.ReleaseSpec{
 		ForProvider: &helmv1beta1.ReleaseSpecForProvider{
 			Chart:     &chart,
 			Namespace: ptr.To("k8gb"),
@@ -222,7 +235,7 @@ func (g gslb) composed() object {
 	if g.service == "" {
 		g.service = "app"
 	}
-	return composed(gslbAPIVersion, gslbKind, gslbName, "", object{
+	return composed(gslbAPIVersion, gslbKind, gslbName, nil, object{
 		"ingress": object{
 			"ingressClassName": g.ingressClass,
 			"rules": []object{{
@@ -242,7 +255,7 @@ func (g gslb) composed() object {
 func demoApp() []object {
 	labels := object{"app": "gslb-demo"}
 	return []object{
-		composed("apps/v1", "Deployment", demoAppName, "", object{
+		composed("apps/v1", "Deployment", demoAppName, nil, object{
 			"replicas": 1,
 			"selector": object{"matchLabels": labels},
 			"template": object{
@@ -254,7 +267,7 @@ func demoApp() []object {
 				}}},
 			},
 		}),
-		composed("v1", "Service", demoServiceName, "", object{
+		composed("v1", "Service", demoServiceName, nil, object{
 			"selector": labels,
 			"ports":    []object{{"port": 80, "targetPort": 80}},
 		}),

@@ -43,6 +43,7 @@ const (
 
 	resourceNameAnnotation = "crossplane.io/composition-resource-name"
 	externalNameAnnotation = "crossplane.io/external-name"
+	pollIntervalAnnotation = "crossplane.io/poll-interval"
 )
 
 // An object is a resource, or a part of one, as a plain map: unlike the typed

@@ -374,20 +374,21 @@ func electionCases() []testCase {
 // directWithoutCredentials: with directApi and without credentials no peer can
 // be read, in no cloud. The observed heartbeats, all of them dead, aren't used in
 // their place: they would make this member a candidate. They are composed all the
-// same.
+// same, and read as seldom as everything else, because nothing needs them.
 func directWithoutCredentials(me member, peers ...member) testCase {
 	xr := composite(me, append(peers[:len(peers):len(peers)], me), object{
 		"heartbeat": object{"read": "directApi", "readTimeoutSeconds": 1},
 	})
-	observed := make([]object, len(peers))
+	observed, heartbeats := make([]object, len(peers)), []object{ownHeartbeat(me, "standby")}
 	for i, p := range peers {
 		observed[i] = observedHeartbeat(p, longAgo, "leader")
+		heartbeats = append(heartbeats, heartbeat{owner: p, pollInterval: providersOwn}.peer())
 	}
 	return testCase{
 		name: "direct-read-without-credentials",
 		xr:   xr,
 		want: alsoStatus(
-			nothingBut(xr, append([]object{ownHeartbeat(me, "standby")}, peerHeartbeats(peers...)...)...),
+			nothingBut(xr, heartbeats...),
 			status{
 				role:   "standby",
 				reason: "higher-priority peer(s) unreadable, holding standby (fail-safe): ['cp-a', 'cp-b', 'cp-c']",

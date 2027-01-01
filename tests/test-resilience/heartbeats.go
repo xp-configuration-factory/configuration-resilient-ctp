@@ -35,6 +35,13 @@ func heartbeatCases() []testCase {
 			member{id: "az-4", provider: "azure", region: "northeurope", geoTag: "us", priority: 4}),
 
 		customLivenessKey(),
+
+		// How often the provider reads the peers follows from the times of the set.
+		// By default it is a minute (see heartbeat.peer).
+		pollInterval("heartbeats-read-with-the-shortest-times", 30, 10, "1m0s"),
+		pollInterval("heartbeats-read-with-a-long-freshness-ttl", 1860, 60, "3m0s"),
+		pollInterval("heartbeats-read-with-a-long-write-throttle", 1860, 660, "2m0s"),
+		pollInterval("heartbeats-read-at-least-every-ten-minutes", 86400, 60, "10m0s"),
 	}
 
 	// The write throttle: a recent heartbeat with the same role stays as it is, so
@@ -112,8 +119,8 @@ func customLivenessKey() testCase {
 		want: alsoStatus(
 			nothingBut(xr,
 				heartbeat{owner: me, livenessKey: key, epoch: strconv.Itoa(farFuture)}.own("standby"),
-				heartbeat{owner: withKey}.peer(),
-				heartbeat{owner: withDefaultKey}.peer()),
+				heartbeat{owner: withKey, pollInterval: "10m0s"}.peer(),
+				heartbeat{owner: withDefaultKey, pollInterval: "10m0s"}.peer()),
 			status{
 				role: "standby",
 				reason: "higher-priority leader(s) still active: ['az-1']; " +
@@ -127,6 +134,26 @@ func customLivenessKey() testCase {
 			observedHeartbeat(withDefaultKey, longAgo, "leader"),
 		},
 	}
+}
+
+// pollInterval expects the provider to read the heartbeat of a peer that often,
+// in every cloud, and the member's own one, which it writes, as often as
+// everything else.
+func pollInterval(name string, freshnessTTL, writeThrottle int, want string) testCase {
+	me := member{id: "aws-1", provider: "aws", region: "us-west-2", geoTag: "us", priority: 1}
+	peers := []member{
+		{id: "aws-2", provider: "aws", region: "us-east-1", geoTag: "us", priority: 2},
+		{id: "az-3", provider: "azure", region: "eastus", geoTag: "us", priority: 3},
+		{id: "gcp-4", provider: "gcp", region: "us-east4", geoTag: "us", priority: 4},
+	}
+	xr := composite(me, append([]member{me}, peers...), object{
+		"heartbeat": object{"freshnessTTLSeconds": freshnessTTL, "writeThrottleSeconds": writeThrottle},
+	})
+	heartbeats := []object{ownHeartbeat(me, "leader")}
+	for _, p := range peers {
+		heartbeats = append(heartbeats, heartbeat{owner: p, pollInterval: want}.peer())
+	}
+	return testCase{name: name, xr: xr, want: nothingBut(xr, heartbeats...)}
 }
 
 // A throttle is a case of a leader that finds its own heartbeat.
