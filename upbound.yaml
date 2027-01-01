@@ -3,6 +3,8 @@ kind: Project
 metadata:
   name: configuration-resilient-ctp
 spec:
+  crossplane:
+    version: '>=v2.0.3-0'
   dependsOn:
   - apiVersion: pkg.crossplane.io/v1
     kind: Function
@@ -15,11 +17,19 @@ spec:
   - apiVersion: pkg.crossplane.io/v1
     kind: Provider
     package: xpkg.upbound.io/upbound/provider-helm
-    version: '>=v1.0.0'
+    version: '>=v1.0.0, <v2.0.0'
   - apiVersion: pkg.crossplane.io/v1
     kind: Provider
     package: xpkg.upbound.io/upbound/provider-aws-ssm
-    version: '>=v2.6.0'
+    version: '>=v2.7.0, <v3.0.0'
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.upbound.io/upbound/provider-family-azure
+    version: '>=v2.7.0, <v3.0.0'
+  - apiVersion: pkg.crossplane.io/v1
+    kind: Provider
+    package: xpkg.upbound.io/upbound/provider-gcp-storage
+    version: '>=v3.0.0, <v4.0.0'
   description: |
     Autonomous multi-control-plane failover/failback via Crossplane
     managementPolicies. Installed on every control plane in a resilience set:

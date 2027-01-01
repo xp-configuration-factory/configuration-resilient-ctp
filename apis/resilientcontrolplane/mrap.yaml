@@ -1,0 +1,12 @@
+# The managed resource types that the ResilientControlPlane composition creates:
+# a heartbeat in each of the three clouds, and the Helm releases of k8gb.
+apiVersion: apiextensions.crossplane.io/v1alpha1
+kind: ManagedResourceActivationPolicy
+metadata:
+  name: configuration-resilient-ctp
+spec:
+  activate:
+  - buckets.storage.gcp.m.upbound.io
+  - parameters.ssm.aws.m.upbound.io
+  - releases.helm.m.crossplane.io
+  - resourcegroups.azure.m.upbound.io
