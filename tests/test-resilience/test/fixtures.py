@@ -215,12 +215,14 @@ def member(cp_id, provider, priority, *, geo="us", region="us-west-2",
 
 def composite(me, members, *, provider_config=None, gslb=None, **spec):
     """The composite resource of the member ``me``, without the fields a case
-    doesn't give. k8gb isn't installed unless a case says so."""
+    doesn't give. k8gb isn't installed unless a case says so. A field of
+    ``gslb`` that is None is left out."""
     identity = {k: v for k, v in me.items() if k != "providerConfigName"}
+    full_gslb = {"hostname": "app.cloud.example.com", "strategy": "failover",
+                 **(gslb or {})}
     full = {
         "identity": identity, "members": members,
-        "gslb": {"hostname": "app.cloud.example.com", "strategy": "failover",
-                 **(gslb or {})},
+        "gslb": {k: v for k, v in full_gslb.items() if v is not None},
         "k8gb": {"install": "never"},
         **spec,
     }

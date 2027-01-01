@@ -210,7 +210,6 @@ spec:
                     Without one, priority and heartbeats alone decide.
                   required:
                     - hostname
-                    - strategy
                   properties:
                     hostname:
                       type: string

@@ -1,7 +1,12 @@
 """The Gslb that the composition makes itself, and the demo app behind it."""
 
-from .expect import demo_app, gslb, own_heartbeat, peer_heartbeat, rendered
-from .fixtures import case, composite, member, observed_release
+from .expect import (
+    LEADS, NEW_TIME, demo_app, gslb, own_heartbeat, peer, peer_heartbeat,
+    rendered, status,
+)
+from .fixtures import (
+    case, composite, member, observed_own_gslb, observed_release,
+)
 
 ME = member("cp-b", "aws", 2, geo="us", region="us-east-1")
 HIGHEST = member("cp-a", "azure", 1, geo="eu", region="westeurope")
@@ -21,6 +26,24 @@ def _gslb(name, spec, objects, *, members=(ME,), operator=READY):
         observed=[operator])
 
 
+def _failover(name, strategy):
+    """Both effects of failover: the Gslb has a primary geo, and the member whose
+    geo is the active one leads although a higher-priority peer can't be read.
+    The composite resource has the strategy, whether it was given or not."""
+    the_xr = composite(ME, [HIGHEST, ME], gslb={"strategy": strategy})
+    the_composite, *composed = rendered(
+        the_xr,
+        status=status("leader", LEADS, handoff=NEW_TIME,
+                      peers=[peer(HIGHEST, "unreadable")]),
+        composed=[own_heartbeat(ME, "leader"), peer_heartbeat(HIGHEST),
+                  gslb({"type": "failover", "primaryGeoTag": "eu"})])
+    the_composite["spec"]["gslb"] = {"strategy": "failover"}
+    return case(name, the_xr, [the_composite, *composed],
+                prior={"role": "standby", "promotionCandidateSince": "1"},
+                observed=[READY, observed_own_gslb(
+                    {"app.cloud.example.com": "Healthy"})])
+
+
 tests = [
     # With failover the member with the lowest priority number is the primary
     # geo, wherever it is in the list: DNS and the election prefer the same one.
@@ -31,6 +54,10 @@ tests = [
                 hostname="shop.example.org", ingress_class="traefik",
                 service="shop")],
           members=[LOWEST, ME, HIGHEST]),
+
+    # A composite resource without a strategy is one with failover.
+    _failover("gslb-strategy-failover", "failover"),
+    _failover("gslb-strategy-left-out", None),
 
     # The other strategies have no primary geo.
     _gslb("gslb-round-robin", {"strategy": "roundRobin"},
