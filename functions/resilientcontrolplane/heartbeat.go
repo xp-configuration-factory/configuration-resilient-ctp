@@ -58,7 +58,7 @@ func (heartbeats) Build(in *input) (built, error) {
 	models := map[resource.Name]any{
 		keyOwnHeartbeat: heartbeat(in.identity, []string{"*"}, map[string]string{
 			in.heartbeat.livenessKey: strconv.Itoa(in.heartbeatEpoch),
-			tagRole:                  in.decision.role,
+			tagRole:                  in.decision.heartbeatRole(),
 			tagID:                    in.identity.id,
 		}, nil),
 	}

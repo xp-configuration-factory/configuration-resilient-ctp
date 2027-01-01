@@ -39,6 +39,14 @@ func hasRead() object {
 	return object{"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "1"}
 }
 
+// announced is the prior status of a member that has announced its takeover for
+// long enough.
+func announced() object {
+	return object{
+		"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "1", "takeoverAnnouncedSince": "1",
+	}
+}
+
 const (
 	// namespace has the composite resource in the cases that use composite.
 	namespace = "resilience"

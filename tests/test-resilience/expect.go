@@ -334,6 +334,7 @@ type status struct {
 	inactive       bool // the DNS answers don't lead to this geo
 	epoch          any  // a number; a new time if nil
 	candidateSince any  // no candidate if nil
+	announcedSince any  // not expected to be there if nil
 	handoff        any  // not expected to be there if nil
 }
 
@@ -360,6 +361,9 @@ func (s status) expected() object {
 	}
 	if s.candidateSince != nil {
 		o["promotionCandidateSince"] = s.candidateSince
+	}
+	if s.announcedSince != nil {
+		o["takeoverAnnouncedSince"] = s.announcedSince
 	}
 	if s.handoff != nil {
 		o["lastHandoffTime"] = s.handoff

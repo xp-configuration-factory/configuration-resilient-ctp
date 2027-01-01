@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -13,6 +14,9 @@ type decision struct {
 	// candidateSince is since when this member waits to take over, in epoch
 	// seconds, or 0.
 	candidateSince int
+	// announcedSince is since when its heartbeat announces that it takes over, in
+	// epoch seconds, or 0.
+	announcedSince int
 	handoffTime    string // when the role last changed, empty when it never has
 }
 
@@ -24,18 +28,31 @@ func (d decision) managementPolicy() []string {
 	return []string{"Observe"}
 }
 
+// heartbeatRole is what the heartbeat of this member says. A takeover is announced
+// by the role that the member is about to have, which every version of this
+// function takes for a leader's.
+func (d decision) heartbeatRole() string {
+	if d.announcedSince != 0 {
+		return roleLeader
+	}
+	return d.role
+}
+
 // decide says whether this member leads. It does if k8gb calls its geo healthy
 // and active, and no other member is in its way. What is in doubt makes it a
 // standby: two leaders are worse than none. own is this member as the others see
 // it, by the heartbeat in its cloud.
 //
-// Three waits keep the number of leaders at one while the leadership moves:
+// Four waits keep the number of leaders at one while the leadership moves:
 //   - The handoff: a member that comes back doesn't take the leadership while one
 //     with a lower priority says that it leads. That one sees it alive and steps
 //     down first.
 //   - The hysteresis: a member that takes over from one with a higher priority
 //     waits until that has been out of the way for a while. Once it leads, it
 //     doesn't wait again unless it was away.
+//   - The announcement: a member that isn't the next one, but takes over because
+//     those before it don't, says so in its heartbeat first. Of two that take over
+//     at the same time, at least one sees the other then.
 //   - The reading: a member without one above it waits until it can have read the
 //     others again, unless it leads already. What it knows of them can be from
 //     before it was away.
@@ -62,11 +79,11 @@ func decide(p *parameters, signal gslbSignal, own peer, peers []peer, prior prio
 	reasons = append(reasons, blockedBy(higher, signal.found && signal.active && p.gslb.strategy == strategyFailover)...)
 
 	if len(reasons) == 0 {
-		var wait string
-		wait, d.candidateSince = waitToLead(p, own, higher, lower, prior, now)
-		if wait != "" {
-			reasons = append(reasons, wait)
+		w := waitToLead(p, own, higher, lower, prior, now)
+		if w.reason != "" {
+			reasons = append(reasons, w.reason)
 		}
+		d.candidateSince, d.announcedSince = w.candidateSince, w.announcedSince
 	}
 	if len(reasons) == 0 {
 		d.role = roleLeader
@@ -85,21 +102,23 @@ func decide(p *parameters, signal gslbSignal, own peer, peers []peer, prior prio
 
 // blockedBy says which members with a higher priority are in the way.
 //
-// soleActive is true when k8gb sends the traffic to this geo under failover.
-// It sends it to one geo only then, so the higher one doesn't serve: it has
-// stepped down because its app is unhealthy, or its region is dead, which a
-// direct read sees as a heartbeat that can't be read. Under the other strategies
-// every healthy geo is active, and without a Gslb nothing says so.
-func blockedBy(higher []peer, soleActive bool) []string {
+// failedOver is true when k8gb sends the traffic to this geo under failover. Then
+// the preferred geo doesn't serve: its member has stepped down because its app is
+// unhealthy, or its region is dead, which a direct read sees as a heartbeat that
+// can't be read. k8gb sends the traffic to all other healthy geos then, so this
+// says nothing about the members in between: waitToLead lets them go first. Under
+// the other strategies every healthy geo is active at any time, and without a Gslb
+// nothing says so.
+func blockedBy(higher []peer, failedOver bool) []string {
 	var leading, alive, unreadable []string
 	for _, p := range higher {
 		switch {
 		case p.fresh && p.role == roleLeader:
-			// Always, also under soleActive: when only the health checks between the
+			// Always, also under failedOver: when only the health checks between the
 			// geos are cut off, each k8gb calls its own geo active, and this heartbeat
 			// is what prevents a second leader.
 			leading = append(leading, p.id)
-		case soleActive:
+		case failedOver:
 		case !p.readable:
 			unreadable = append(unreadable, p.id)
 		case p.fresh:
@@ -120,9 +139,13 @@ func blockedBy(higher []peer, soleActive bool) []string {
 	return reasons
 }
 
-// waitToLead says what a member that nothing blocks still waits for, if
-// anything, and since when it is a candidate.
-func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus, now time.Time) (reason string, candidateSince int) {
+// A wait is what a member that nothing blocks still waits for, if anything.
+type wait struct {
+	reason                         string // empty when it leads
+	candidateSince, announcedSince int    // see decision
+}
+
+func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus, now time.Time) wait {
 	var leading []string
 	for _, other := range lower {
 		if other.fresh && other.role == roleLeader {
@@ -130,24 +153,96 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus
 		}
 	}
 	if len(leading) > 0 {
-		return "waiting for lower-priority leader(s) " + pythonList(leading) + " to release (two-phase handoff)", 0
+		return wait{reason: "waiting for lower-priority leader(s) " + pythonList(leading) + " to release (two-phase handoff)"}
 	}
 
 	epoch := int(now.Unix())
 	window := max(1, p.hysteresisPeriods) * max(1, p.heartbeat.writeThrottle)
 	if leadsStill(p, own, prior, now, window) {
-		return "", 0
+		return wait{}
 	}
 	if len(higher) == 0 {
 		return waitToRead(p, lower, prior, epoch, window)
 	}
-	if prior.promotionCandidateSince <= 0 {
-		return "promotion candidate; starting hysteresis", epoch
+	since := prior.promotionCandidateSince
+	if since <= 0 {
+		return wait{reason: "promotion candidate; starting hysteresis", candidateSince: epoch}
 	}
-	if elapsed := epoch - prior.promotionCandidateSince; elapsed < window {
-		return fmt.Sprintf("hysteresis %ds/%ds", elapsed, window), prior.promotionCandidateSince
+	first := goFirst(p, higher)
+	turn := window + len(first)*p.heartbeat.turn()
+	elapsed := epoch - since
+	switch {
+	case elapsed >= turn && len(first) == 0:
+		return wait{}
+	case elapsed >= turn:
+		return announce(p, first, prior, epoch, window)
+	case len(first) > 0:
+		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds, as %s can take over first", elapsed, turn, pythonList(first)), candidateSince: since}
+	default:
+		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds", elapsed, turn), candidateSince: since}
 	}
-	return "", 0
+}
+
+// goFirst are the members with a higher priority that can take over before this
+// one from the one with the highest: all but those that are dead. They aren't in
+// the way, so they are standbys or can't be read, and nothing says whether k8gb
+// calls their geos healthy.
+func goFirst(p *parameters, higher []peer) []string {
+	highest := slices.MinFunc(higher, func(a, b peer) int { return a.priority - b.priority })
+	// The heartbeat of a living member can look dead until it is read again.
+	limit := p.heartbeat.freshnessTTL + p.heartbeat.untilRead()
+	var ids []string
+	for _, other := range higher {
+		if other.id != highest.id && (!other.readable || other.age <= limit) {
+			ids = append(ids, other.id)
+		}
+	}
+	return ids
+}
+
+// announce lets a member take over that others could have gone before, after its
+// heartbeat has said leader for long enough. Any other one has seen that within
+// untilSeen, and doesn't take over from then on. If it did before, this member sees
+// it within untilSeen after that, and becomes a standby. If its heartbeat can't be
+// read, it has stepped down by then: it doesn't lead beside a leader.
+func announce(p *parameters, first []string, prior priorStatus, epoch, hysteresis int) wait {
+	w := wait{candidateSince: prior.promotionCandidateSince, announcedSince: prior.takeoverAnnouncedSince}
+	if w.announcedSince <= 0 || wasAway(p, prior, epoch, hysteresis) {
+		w.announcedSince = epoch
+	}
+	elapsed, announcement := epoch-w.announcedSince, p.heartbeat.untilSeen()+max(p.heartbeat.untilSeen(), usualDelay)
+	if elapsed >= announcement {
+		return wait{}
+	}
+	w.reason = fmt.Sprintf("%s didn't take over; announcing that this member does: %ds/%ds", pythonList(first), elapsed, announcement)
+	return w
+}
+
+// turn is how much longer a member waits for each one that goes first, so that it
+// sees that one lead before its own wait ends. The other one can see up to
+// untilSeen later that it may take over, and run a little later than this one, both
+// when its wait starts and when it ends. Its heartbeat then needs untilSeen again.
+//
+// With the default times this is 2 x 120 + 120 = 360 seconds, and with directApi
+// 2 x 30 + 120 = 180. It needn't be right for every delay: the announcement is what
+// prevents two leaders.
+func (h heartbeatParameters) turn() int { return 2*h.untilSeen() + usualDelay }
+
+// untilSeen is the time in seconds in which every other member has seen a change of
+// this member's heartbeat, if it runs then.
+func (h heartbeatParameters) untilSeen() int { return timeToWrite + h.untilRead() }
+
+// timeToWrite is the time in seconds in which a change of a heartbeat is in the
+// cloud. It usually takes about 10.
+const timeToWrite = 30
+
+// untilRead is the time in seconds in which every heartbeat is read once. A direct
+// read is as recent as the run.
+func (h heartbeatParameters) untilRead() int {
+	if h.direct {
+		return 0
+	}
+	return int(h.longestPoll().Seconds())
 }
 
 // usualDelay is how much older than writeThrottleSeconds, in seconds, the last
@@ -158,26 +253,22 @@ const usualDelay = 120
 // waitToRead is what a member without one above it waits for at epoch, the time
 // of this run: until the provider can have read every other member again. Only a
 // member that leads and wasn't away doesn't wait.
-func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresis int) (reason string, candidateSince int) {
+func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresis int) wait {
 	if len(lower) == 0 || p.heartbeat.direct { // there is none to read, or this run has read them
-		return "", 0
+		return wait{}
 	}
-	sinceLastRun := epoch - prior.selfHeartbeatEpoch
 	// With short times this is longer than what leadsStill allows. Stepping down
 	// again and again in normal operation would make no set of them safer.
-	if prior.role == roleLeader && sinceLastRun <= p.heartbeat.writeThrottle+usualDelay {
-		return "", 0
+	if prior.role == roleLeader && epoch-prior.selfHeartbeatEpoch <= p.heartbeat.writeThrottle+usualDelay {
+		return wait{}
 	}
 	since := prior.promotionCandidateSince
-	// A wait from before the member was away doesn't count. The limit is the time
-	// in which another one can take over, and not a shorter one: where Crossplane
-	// runs the function more seldom than that, the wait would never end.
-	if since <= 0 || sinceLastRun > max(p.heartbeat.freshnessTTL, usualDelay)+hysteresis {
+	if since <= 0 || wasAway(p, prior, epoch, hysteresis) {
 		since = epoch
 	}
-	round := int(p.heartbeat.longestPoll().Seconds())
+	round := p.heartbeat.untilRead()
 	if elapsed := epoch - since; elapsed < round {
-		return fmt.Sprintf("waiting to read the other members' heartbeats again: %ds/%ds", elapsed, round), since
+		return wait{reason: fmt.Sprintf("waiting to read the other members' heartbeats again: %ds/%ds", elapsed, round), candidateSince: since}
 	}
 	// By now every heartbeat was read within the last round. That of a living
 	// leader was fresh then, but may have got too old since.
@@ -189,10 +280,18 @@ func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresi
 		}
 	}
 	if len(maybeLeading) > 0 {
-		return fmt.Sprintf("lower-priority leader(s) %s may still be alive, waiting until their last heartbeat is older than %ds",
-			pythonList(maybeLeading), limit), since
+		return wait{reason: fmt.Sprintf("lower-priority leader(s) %s may still be alive, waiting until their last heartbeat is older than %ds",
+			pythonList(maybeLeading), limit), candidateSince: since}
 	}
-	return "", 0
+	return wait{}
+}
+
+// wasAway says whether a wait is from before this member was away, and doesn't
+// count. The limit is the time in which another one can take over, and not a
+// shorter one: where Crossplane runs the function more seldom than that, the wait
+// would never end.
+func wasAway(p *parameters, prior priorStatus, epoch, hysteresis int) bool {
+	return epoch-prior.selfHeartbeatEpoch > max(p.heartbeat.freshnessTTL, usualDelay)+hysteresis
 }
 
 // leadsStill says whether this member has led without a break up to now. That its

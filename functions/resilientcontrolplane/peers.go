@@ -16,7 +16,7 @@ import (
 // A key has only lower-case letters, digits and hyphens. AWS, Azure and GCP all
 // take it then.
 const (
-	tagRole = "resilient-role" // leader or standby
+	tagRole = "resilient-role" // leader, also of a member about to lead, or standby
 	tagID   = "resilient-cp-id"
 	// The time has its key from spec.heartbeat.livenessKey. Its value is in epoch
 	// seconds, as the label of a GCP bucket can't have a colon.

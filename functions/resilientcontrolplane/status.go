@@ -15,6 +15,7 @@ type priorStatus struct {
 	role                    string // empty before the first run
 	selfHeartbeatEpoch      int
 	promotionCandidateSince int // 0 when it wasn't a candidate
+	takeoverAnnouncedSince  int // 0 when it hasn't announced a takeover
 	lastHandoffTime         string
 }
 
@@ -32,6 +33,8 @@ func readPriorStatus(oxr *resource.Composite) (priorStatus, error) {
 		role:               text("status.role"),
 		selfHeartbeatEpoch: parseEpoch(text("status.selfHeartbeatEpoch")),
 		lastHandoffTime:    text("status.lastHandoffTime"),
+
+		takeoverAnnouncedSince: parseEpoch(text("status.takeoverAnnouncedSince")),
 	}
 	if since := text("status.promotionCandidateSince"); since != "" {
 		n, err := strconv.Atoi(strings.TrimSpace(since))
@@ -83,6 +86,9 @@ func statusOf(in *input) map[string]any {
 			"isActiveForGeo": in.signal.active,
 		},
 		"status.peers": peers,
+	}
+	if d.announcedSince != 0 {
+		status["status.takeoverAnnouncedSince"] = strconv.Itoa(d.announcedSince)
 	}
 	if d.handoffTime != "" {
 		status["status.lastHandoffTime"] = d.handoffTime

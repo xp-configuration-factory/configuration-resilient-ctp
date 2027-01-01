@@ -120,6 +120,8 @@ composed.
 - **It has three tags:** the time in seconds since the epoch under `heartbeat.livenessKey`
   (`last-reconciliation-timestamp-utc` by default), the role under `resilient-role`, and the id
   under `resilient-cp-id`. A label in GCP can't have a colon, so the time isn't written as a date.
+- **The role is `leader` or `standby`.** A member that is about to take over can say `leader` a few
+  minutes before it leads (§7).
 - **Not every run writes it.** The time stays until it is older than `writeThrottleSeconds`. A
   change of the role is written at once.
 - **A heartbeat without a time that can be read** counts as one that can't be read.
@@ -151,11 +153,14 @@ control plane leads if **all three** hold:
 
 **The exception under `failover`:** there is a `Gslb`, `spec.gslb.strategy` is `failover`, and k8gb
 sends the traffic to this member's geo. Then a member that comes first is in the way only while it
-is alive as `leader`. k8gb prefers that member's geo, so if the traffic comes here, that one doesn't
-serve: its application is unhealthy and it has stepped down, or its region is down. With
+is alive as `leader`. k8gb prefers the geo of the first member, so if the traffic comes here, that
+one doesn't serve: its application is unhealthy and it has stepped down, or its region is down. With
 `heartbeat.read: directApi` a region that is down looks like a heartbeat that can't be read. Without
 this exception no other member could take over in these two cases. With `roundRobin` and `geoip`
 traffic says nothing about the others, so there is no exception.
+
+With three or more members, k8gb then sends the traffic to **all** other healthy geos, so the
+exception holds for several members at once. They take turns (§7).
 
 A higher number that can't be read never holds a member back. Otherwise the preferred leader
 couldn't lead when a standby is gone.
@@ -167,8 +172,6 @@ couldn't lead when a standby is gone.
 - **A leader that is cut off from the clouds.** Its heartbeat expires and another member takes over,
   but it can't read that, and its status goes on saying `leader`. When the connection is back, both
   lead until they have read each other's heartbeats.
-- **Three or more members under `failover`.** When the preferred geo is unhealthy, k8gb sends the
-  traffic to all other healthy geos. Two of these members can then take over at about the same time.
 - **A control plane that was away while it waited to take over, or as an interim leader with a
   hysteresis longer than `freshnessTTLSeconds`.** It can lead in its first run after that, on what
   it had read before.
@@ -193,6 +196,32 @@ several geos serve traffic. See [`DESIGN-NOTES.md`](./DESIGN-NOTES.md) §6.
 which its heartbeat says at once. The next member becomes a candidate and waits for
 `failback.hysteresisPeriods` × `heartbeat.writeThrottleSeconds`, 180 seconds by default. If the
 first one comes back in that time, the wait ends, and starts from the beginning the next time.
+
+**With `gslb.strategy: failover` and three or more members** the second member takes over as above.
+Its heartbeat says only `standby` until then, and not whether its own geo is healthy. So the third
+one can't know whether it has to step in, and does two things before it leads:
+
+1. **It lets the second one go first.** It waits longer, by 2 × (time to read + 30) + 120 seconds.
+   The time to read is the poll interval of the heartbeats plus 30 seconds, 90 by default, and 0
+   with `directApi`. The other 30 seconds are for writing a heartbeat to the cloud. That is enough
+   for the second one to see the failure later and to run later, and for its `leader` to be seen
+   here.
+2. **It announces its takeover.** Its heartbeat says `leader`, while its `status.role` is still
+   `standby`. That lasts for the time to read + 30 seconds, until every other member has seen it and
+   no longer takes over, and then for as long again, but at least 120 seconds: a member that took
+   over just before is seen here by then, and one whose heartbeat can't be read has stepped down.
+   The second one can become healthy at any moment, so the first step alone wouldn't be enough.
+
+| With the default times, in seconds | `mr` | `directApi` |
+|---|---|---|
+| Hysteresis, as for the second member | 180 | 180 |
+| Lets the second one go first | 2 × (90 + 30) + 120 = 360 | 2 × (0 + 30) + 120 = 180 |
+| Announces its takeover | (90 + 30) + 120 = 240 | (0 + 30) + 120 = 150 |
+| **Together** | **780** | **510** |
+
+A fourth member lets two go first, and so on. A member that is dead isn't waited for, and the first
+one isn't either. With two members, with another strategy and without a `Gslb` nobody has to take
+turns.
 
 **Failback** is automatic. The member with the lowest number comes back:
 
@@ -221,6 +250,7 @@ simulation that runs the function's election, not measured on real clusters:
 | Hysteresis | 180 |
 | Until the next run of the function | 0–66 |
 | **Failover: from the death of the leader to the next one** | **about 4 to 8 minutes, mostly 6** |
+| **The same for the third member, while the second one is alive and doesn't take over** | **about 14 to 19 minutes**, with `directApi` 10 to 14 |
 | **Failback: from the first run of the returning member until it leads** | **about 2 to 6 minutes**, of which nobody leads for 1 to 5 |
 | **A new set: until the first leader** | **about 2 minutes**, up to 3.5 |
 

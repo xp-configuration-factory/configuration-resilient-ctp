@@ -108,7 +108,7 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 
 	own := observedTags(observed, keyOwnHeartbeat, p.identity.provider)
 	in.decision = decide(p, in.signal, peerOf(p.identity, own, p.heartbeat, now), in.peers, prior, now)
-	in.heartbeatEpoch = heartbeatEpoch(own, p.heartbeat, in.decision.role, now)
+	in.heartbeatEpoch = heartbeatEpoch(own, p.heartbeat, in.decision.heartbeatRole(), now)
 	return in, nil
 }
 

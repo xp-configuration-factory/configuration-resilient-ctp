@@ -30,10 +30,14 @@ func (c electionCase) testCase() testCase {
 	}
 	spec["gslb"] = gslb
 	xr := composite(c.me, c.members, spec)
+	heartbeatRole := c.want.role
+	if c.want.announcedSince != nil {
+		heartbeatRole = "leader"
+	}
 	return testCase{
 		name:     c.name,
 		xr:       xr,
-		want:     []object{compositeWith(xr, c.want), ownHeartbeat(c.me, c.want.role)},
+		want:     []object{compositeWith(xr, c.want), ownHeartbeat(c.me, heartbeatRole)},
 		prior:    c.prior,
 		observed: c.observed,
 		cluster:  c.cluster,
@@ -63,6 +67,7 @@ func electionCases() []testCase {
 		firstUnreadable  = "higher-priority peer(s) unreadable, holding standby (fail-safe): ['cp-a']"
 		startsHysteresis = "promotion candidate; starting hysteresis"
 		startsToRead     = "waiting to read the other members' heartbeats again: 0s/90s"
+		announces        = "['cp-b'] didn't take over; announcing that this member does: 0s/240s"
 	)
 
 	cases := []electionCase{
@@ -441,6 +446,106 @@ func electionCases() []testCase {
 			want: status{
 				role: "standby", reason: "higher-priority peer(s) alive: ['cp-a']", peers: []peer{{first, aliveFromTheFuture}},
 			},
+		},
+
+		// --- Failover with three members --------------------------------------
+		//
+		// The preferred member is dead, and k8gb sends the traffic to both other
+		// geos. Each is healthy and active, and sees the other one alive as standby.
+
+		// The second one takes over, as in a set of two.
+		{
+			name: "second-of-three-takes-over", me: second, members: []member{first, second, third},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(third, farFuture, "standby")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "leader", reason: leads, peers: []peer{{first, dead}, {third, aliveFromTheFuture}}, handoff: newTime,
+			},
+		},
+
+		// The third one has waited for as long, and doesn't take over with it: it
+		// lets the second one go first, here for 360 seconds longer.
+		{
+			name: "third-of-three-lets-the-second-go-first", me: third, members: []member{first, second, third},
+			spec: object{
+				"heartbeat": object{"writeThrottleSeconds": 500000000}, "failback": object{"hysteresisPeriods": 2},
+			},
+			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "standby")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "standby", reason: matching(`^hysteresis [0-9]+s/1000000360s, as .{2}cp-b.{2} can take over first$`),
+				candidateSince: strconv.Itoa(longAgo), peers: []peer{{first, dead}, {second, aliveFromTheFuture}},
+			},
+		},
+
+		// The second one didn't take over. The third one announces in its heartbeat
+		// that it does, and is a standby until the others have seen that.
+		{
+			name: "third-of-three-announces-its-takeover", me: third, members: []member{first, second, third},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "standby")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "standby", reason: announces, candidateSince: "1", announcedSince: newEpochString,
+				peers: []peer{{first, dead}, {second, aliveFromTheFuture}},
+			},
+		},
+		{
+			name: "third-of-three-announces-past-unreadable-peers", me: third, members: []member{first, second, third},
+			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			cluster: userGslbs(serving()),
+			want: status{
+				role: "standby", reason: announces, candidateSince: "1", announcedSince: newEpochString,
+				peers: []peer{{first, unreadable}, {second, unreadable}},
+			},
+		},
+
+		// Nobody else leads at the end of the announcement: the third one does, so
+		// that the set has a leader although the second one is alive.
+		{
+			name: "third-of-three-takes-over", me: third, members: []member{first, second, third},
+			prior:    announced(),
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "standby")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "leader", reason: leads, peers: []peer{{first, dead}, {second, aliveFromTheFuture}}, handoff: newTime,
+			},
+		},
+
+		// The second one has taken over in the meantime: the third one takes its
+		// announcement back.
+		{
+			name: "third-of-three-sees-the-second-lead", me: third, members: []member{first, second, third},
+			prior:    announced(),
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "leader")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "standby", reason: "higher-priority leader(s) still active: ['cp-b']",
+				peers: []peer{{first, dead}, {second, aliveFromTheFuture}},
+			},
+		},
+
+		// The second one sees the announcement and doesn't take over beside it.
+		{
+			name: "second-of-three-sees-the-third-announce", me: second, members: []member{first, second, third},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(third, farFuture, "leader")},
+			cluster:  userGslbs(serving()),
+			want: status{
+				role: "standby", reason: "waiting for lower-priority leader(s) ['cp-c'] to release (two-phase handoff)",
+				peers: []peer{{first, dead}, {third, aliveFromTheFuture}},
+			},
+		},
+
+		// A second one that is dead doesn't go first.
+		{
+			name: "third-of-three-does-not-wait-for-a-dead-second", me: third, members: []member{first, second, third},
+			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, longAgo, "standby")},
+			cluster:  userGslbs(serving()),
+			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}, {second, dead}}, handoff: newTime},
 		},
 
 		// --- Several peers ----------------------------------------------------

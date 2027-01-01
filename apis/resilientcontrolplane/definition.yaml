@@ -271,10 +271,12 @@ spec:
                         alive or can't be read always holds the others back.
 
                         With failover and three or more members, k8gb sends
-                        traffic to several geos while the preferred one is
-                        unhealthy. Two of them can then become leader at about
-                        the same time, until they have read each other's
-                        heartbeats.
+                        traffic to all other healthy geos while the preferred
+                        one is unhealthy. Still only one member takes over: the
+                        one with the next lowest number. The others wait longer,
+                        and lead only if those before them don't, for example
+                        because their geos are unhealthy too. See
+                        failback.hysteresisPeriods.
                       enum:
                         - failover
                         - roundRobin
@@ -657,6 +659,17 @@ spec:
                         heartbeat.freshnessTTLSeconds and than
                         heartbeat.writeThrottleSeconds plus 120 seconds.
 
+                        With gslb.strategy failover and three or more members,
+                        others can come before this one that are alive or can't
+                        be read, besides the one with the lowest number. This
+                        member waits longer for each of them, so that they can
+                        take over first: 360 seconds with the default times, 180
+                        with heartbeat.read directApi. If none does, its
+                        heartbeat says leader for another 240 seconds, 150 with
+                        directApi, before it leads. The others see that and
+                        don't take over at the same time. status.role is standby
+                        until it leads.
+
                         A member that has taken over stays leader as long as its
                         own heartbeat isn't older than this product or
                         heartbeat.freshnessTTLSeconds, whichever is longer. If
@@ -712,6 +725,13 @@ spec:
                     Since when this member has been waiting to lead while no
                     other member is in its way, in seconds since the epoch.
                     Empty when it isn't waiting. See failback.hysteresisPeriods.
+                takeoverAnnouncedSince:
+                  type: string
+                  description: >-
+                    Since when this member's heartbeat says leader although it
+                    doesn't lead yet, in seconds since the epoch. It announces a
+                    takeover so, in a set of three or more members. Not set
+                    otherwise. See failback.hysteresisPeriods.
                 reason:
                   type: string
                   description: >-

@@ -38,8 +38,6 @@ What is there, and what isn't yet. Companion to [`SPEC.md`](./SPEC.md).
 - [ ] **Patching the resources of other compositions** (`policyControl`, SPEC §9.2), for packages
   that can't be changed
 - [ ] **A switch for the automatic failback** (`failback.automatic`), which has no effect today
-- [ ] **Three or more members under `failover`:** two of them can take over at about the same time
-  (SPEC §6)
 - [ ] **External names that the cloud chooses.** Today all control planes have to know the name of a
   shared resource beforehand ([`DESIGN-NOTES.md`](./DESIGN-NOTES.md) §3)
 - [ ] **Heartbeats in DNS**, for sets in several clouds without credentials for all of them
