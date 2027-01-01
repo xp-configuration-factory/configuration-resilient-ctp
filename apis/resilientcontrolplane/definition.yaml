@@ -12,6 +12,33 @@ spec:
     - name: v1alpha1
       served: true
       referenceable: true
+      additionalPrinterColumns:
+        - name: ID
+          type: string
+          description: Id of this control plane in the set, as set in the spec
+          jsonPath: .spec.identity.id
+        - name: PRIORITY
+          type: integer
+          description: >-
+            Rank of this control plane in the election, as set in the spec. The
+            lowest number is the preferred leader.
+          jsonPath: .spec.identity.priority
+        - name: ROLE
+          type: string
+          description: Whether this control plane is the leader of the set or a standby
+          jsonPath: .status.role
+        - name: LAST-HANDOFF
+          type: date
+          priority: 1
+          description: >-
+            Time since the role of this control plane last changed between leader
+            and standby. Empty until it has changed once.
+          jsonPath: .status.lastHandoffTime
+        - name: REASON
+          type: string
+          priority: 1
+          description: Why this control plane has this role
+          jsonPath: .status.reason
       schema:
         openAPIV3Schema:
           type: object
