@@ -24,6 +24,11 @@ func dead(id string, priority int, role string) peer {
 	return peer{member: member{id: id, priority: priority}, readable: true, age: 1000, role: role}
 }
 
+func aged(p peer, age int) peer {
+	p.age = age
+	return p
+}
+
 func unreadable(id string, priority int) peer {
 	return peer{member: member{id: id, priority: priority}, age: unknownAge}
 }
@@ -39,12 +44,19 @@ func TestDecide(t *testing.T) {
 
 		// A candidate whose hysteresis, 3 x 60 seconds, is over.
 		waited = priorStatus{role: roleStandby, promotionCandidateSince: now - 180}
+
+		// What a member without a higher one above it waits for at first.
+		startsToRead = decision{role: roleStandby, candidateSince: now,
+			reason: "waiting to read the other members' heartbeats again: 0s/90s"}
+		// It has waited for long enough, and has run until now.
+		hasRead = priorStatus{role: roleStandby, promotionCandidateSince: now - 90, selfHeartbeatEpoch: now - 90}
 	)
 	const handoff = "2026-02-03T04:05:06Z"
 	const justNow = "2027-01-15T08:00:00Z"
 
 	cases := map[string]struct {
 		strategy string // failover if empty
+		direct   bool
 		signal   gslbSignal
 		own      peer // can't be read if empty
 		peers    []peer
@@ -130,9 +142,58 @@ func TestDecide(t *testing.T) {
 			signal: noGslb, peers: []peer{alive("c", 3, roleLeader), alive("d", 4, roleLeader)},
 			want: decision{role: roleStandby, reason: "waiting for lower-priority leader(s) ['c', 'd'] to release (two-phase handoff)"},
 		},
-		"LowerStandby":    {signal: noGslb, peers: []peer{alive("c", 3, roleStandby)}, want: decision{role: roleLeader, reason: reasonLeads}},
-		"LowerDead":       {signal: noGslb, peers: []peer{dead("c", 3, roleLeader)}, want: decision{role: roleLeader, reason: reasonLeads}},
-		"LowerUnreadable": {signal: noGslb, peers: []peer{unreadable("c", 3)}, want: decision{role: roleLeader, reason: reasonLeads}},
+		// Without one it still waits until it can have read all of them again.
+		"LowerStandby":         {signal: noGslb, peers: []peer{alive("c", 3, roleStandby)}, want: startsToRead},
+		"LowerDead":            {signal: noGslb, peers: []peer{dead("c", 3, roleLeader)}, want: startsToRead},
+		"LowerUnreadable":      {signal: noGslb, peers: []peer{unreadable("c", 3)}, want: startsToRead},
+		"LowerDeadWhileActive": {signal: serving, peers: []peer{dead("c", 3, roleLeader)}, want: startsToRead},
+		"ReadingGoesOn": {
+			signal: noGslb, peers: []peer{dead("c", 3, roleStandby)},
+			prior: priorStatus{role: roleStandby, promotionCandidateSince: now - 89, selfHeartbeatEpoch: now - 89},
+			want: decision{role: roleStandby, candidateSince: now - 89,
+				reason: "waiting to read the other members' heartbeats again: 89s/90s"},
+		},
+		"ReadingIsOver": {
+			signal: noGslb, prior: hasRead,
+			peers: []peer{alive("c", 3, roleStandby), dead("d", 4, roleLeader), unreadable("e", 5)},
+			want:  decision{role: roleLeader, reason: reasonLeads, handoffTime: justNow},
+		},
+		"ReadingHasFoundALeader": {
+			signal: noGslb, prior: hasRead, peers: []peer{dead("c", 3, roleStandby), alive("d", 4, roleLeader)},
+			want: decision{role: roleStandby, reason: "waiting for lower-priority leader(s) ['d'] to release (two-phase handoff)"},
+		},
+		// The heartbeat of a living leader can get that old until it is read again.
+		"ReadingIsOverWithALeaderThatMayBeAlive": {
+			signal: noGslb, prior: hasRead, peers: []peer{aged(dead("c", 3, roleLeader), 270), aged(dead("d", 4, roleStandby), 181)},
+			want: decision{role: roleStandby, candidateSince: now - 90,
+				reason: "lower-priority leader(s) ['c'] may still be alive, waiting until their last heartbeat is older than 270s"},
+		},
+		"ReadingIsOverWithALeaderThatIsDead": {
+			signal: noGslb, prior: hasRead, peers: []peer{aged(dead("c", 3, roleLeader), 271)},
+			want: decision{role: roleLeader, reason: reasonLeads, handoffTime: justNow},
+		},
+		// It was away again before it had read them.
+		"ReadingIsInterrupted": {
+			signal: noGslb, peers: []peer{dead("c", 3, roleStandby)},
+			prior: priorStatus{role: roleStandby, promotionCandidateSince: now - 3600, selfHeartbeatEpoch: now - 3600},
+			want:  startsToRead,
+		},
+		// The function has read them in this very run.
+		"LowerDeadWithADirectRead": {
+			direct: true, signal: noGslb, peers: []peer{dead("c", 3, roleLeader)},
+			want: decision{role: roleLeader, reason: reasonLeads},
+		},
+		"LowerUnreadableWithADirectRead": {
+			direct: true, signal: noGslb, peers: []peer{unreadable("c", 3)},
+			prior: priorStatus{role: roleLeader, selfHeartbeatEpoch: now - 3600, lastHandoffTime: handoff},
+			want:  decision{role: roleLeader, reason: reasonLeads, handoffTime: handoff},
+		},
+		"RecoveredLeaderWithADeadLower": {
+			signal: noGslb, peers: []peer{dead("c", 3, roleStandby)},
+			prior: priorStatus{role: roleLeader, selfHeartbeatEpoch: now - 3600, lastHandoffTime: handoff},
+			want: decision{role: roleStandby, candidateSince: now, handoffTime: justNow,
+				reason: "waiting to read the other members' heartbeats again: 0s/90s"},
+		},
 		// Also where this member was the leader before: it has been away.
 		"RecoveredLeaderWithALowerLeader": {
 			signal: noGslb, peers: []peer{alive("c", 3, roleLeader)},
@@ -203,7 +264,7 @@ func TestDecide(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			p := &parameters{identity: member{id: "b", priority: 2}, hysteresisPeriods: 3}
-			p.heartbeat.freshnessTTL, p.heartbeat.writeThrottle = 180, 60
+			p.heartbeat.freshnessTTL, p.heartbeat.writeThrottle, p.heartbeat.direct = 180, 60, tc.direct
 			p.gslb.strategy = tc.strategy
 			if tc.strategy == "" {
 				p.gslb.strategy = strategyFailover
@@ -245,9 +306,99 @@ func TestHowLongALeaderStaysLeader(t *testing.T) {
 	}
 }
 
+// The one with the lowest number stays it at least as long as it can take until
+// its next run, whatever the times of the set are and whether its heartbeat
+// reaches the cloud or not.
+func TestHowLongTheFirstStaysLeader(t *testing.T) {
+	cases := map[string]struct {
+		times setTimes
+		own   map[string]string // its heartbeat in the cloud
+		want  int               // the age in seconds up to which it stays leader
+	}{
+		"Defaults":          {setTimes{180, 60, 3}, nil, 180},
+		"ShortHysteresis":   {setTimes{180, 60, 1}, nil, 180},
+		"LongHysteresis":    {setTimes{180, 60, 5}, nil, 300},
+		"LongTTL":           {setTimes{600, 60, 1}, heartbeatOf(now, roleLeader), 600},
+		"LongWriteThrottle": {setTimes{900, 600, 1}, nil, 720},
+		"Shortest":          {setTimes{30, 10, 1}, nil, 130},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := tc.times.member("a", 1)
+			for age := range 1000 {
+				if got := staysLeader(p, tc.own, age, dead("b", 2, roleStandby)); got != (age <= tc.want) {
+					t.Fatalf("after %d seconds: leader is %t, want it up to %d seconds", age, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// A set gets its leader, however short its times are, and also where Crossplane
+// runs the function more seldom than by default.
+func TestFirstLeadsAfterTheWait(t *testing.T) {
+	for _, tc := range []struct {
+		times          setTimes
+		interval, want int // in seconds
+	}{
+		{setTimes{180, 60, 3}, 60, 120},
+		{setTimes{180, 60, 3}, 300, 300},
+		{setTimes{30, 10, 1}, 66, 132},
+		{setTimes{6060, 60, 3}, 60, 660}, // its peers are read every 10 minutes
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			p := tc.times.member("a", 1)
+			var prior priorStatus
+			for after := 0; after <= tc.want; after += tc.interval {
+				clock := at(now + after)
+				d := decide(p, gslbSignal{healthy: true, active: true}, peer{}, []peer{unreadable("b", 2)}, prior, clock)
+				if (d.role == roleLeader) != (after >= tc.want) {
+					t.Fatalf("after %d seconds: %s (%s), want it to lead after %d", after, d.role, d.reason, tc.want)
+				}
+				prior = priorStatus{role: d.role, selfHeartbeatEpoch: now + after, promotionCandidateSince: d.candidateSince}
+			}
+		})
+	}
+}
+
+// A member that comes back never leads beside one that has taken over, although
+// it still has what it read before it was away, and although the heartbeat of a
+// living leader can look dead for a moment.
+func TestReturningMemberFindsTheLeader(t *testing.T) {
+	const (
+		runs  = 66  // the longest time between two runs of the function
+		reads = 90  // between two reads of a peer's heartbeat
+		beats = 126 // between two heartbeats of a leader
+		delay = 10  // until one is in the cloud
+	)
+	p := setTimes{180, 60, 3}.member("a", 1)
+	c := member{id: "c", priority: 3}
+	for firstRead := 0; firstRead <= reads; firstRead += 2 {
+		for firstBeat := 0; firstBeat < beats; firstBeat += 3 {
+			for firstRun := 0; firstRun < runs; firstRun += 3 {
+				prior := priorStatus{role: roleLeader, selfHeartbeatEpoch: now - 3600}
+				for clock := firstRun; clock < 1200; clock += runs {
+					tags := heartbeatOf(now-3600, roleStandby)
+					if clock >= firstRead {
+						inCloud := clock - (clock-firstRead)%reads - delay
+						tags = heartbeatOf(now+inCloud-(inCloud+2*beats-firstBeat)%beats, roleLeader)
+					}
+					peers := []peer{peerOf(c, tags, p.heartbeat, at(now+clock))}
+					d := decide(p, gslbSignal{healthy: true, active: true}, peer{}, peers, prior, at(now+clock))
+					if d.role == roleLeader {
+						t.Fatalf("it leads after %d seconds (first read after %d, run after %d, heartbeat after %d)",
+							clock, firstRead, firstRun, firstBeat)
+					}
+					prior = priorStatus{role: d.role, selfHeartbeatEpoch: now + clock, promotionCandidateSince: d.candidateSince}
+				}
+			}
+		}
+	}
+}
+
 // A member that was away is no leader any more from the second on in which
 // another one can have taken its place: one that waits out the hysteresis first,
-// or the one with the lowest number, which doesn't.
+// or the one with the lowest number, which waits for less.
 func TestReturningLeaderIsLaterThanNoOther(t *testing.T) {
 	for _, times := range []setTimes{
 		{30, 10, 1}, // the smallest that the XRD accepts
@@ -264,7 +415,7 @@ func TestReturningLeaderIsLaterThanNoOther(t *testing.T) {
 						peers = append(peers, dead("a", 1, roleLeader))
 					}
 					d := decide(other, gslbSignal{healthy: true, active: true}, peer{}, peers, prior, at(now+away))
-					prior = priorStatus{role: d.role, promotionCandidateSince: d.candidateSince}
+					prior = priorStatus{role: d.role, selfHeartbeatEpoch: now + away, promotionCandidateSince: d.candidateSince}
 					if d.role != roleLeader {
 						continue
 					}
@@ -351,9 +502,9 @@ func failoverAndBack(t *testing.T, times setTimes) {
 			leaders = append(leaders, leader)
 		}
 	}
-	// Nobody in between: while b waits for a's heartbeat to expire and for the
-	// hysteresis, and while it hands over.
-	if diff := cmp.Diff([]string{"a", "", "b", "", "a"}, leaders); diff != "" {
+	// Nobody in between: while a reads b's heartbeat at first, while b waits for
+	// a's heartbeat to expire and for the hysteresis, and while it hands over.
+	if diff := cmp.Diff([]string{"", "a", "", "b", "", "a"}, leaders); diff != "" {
 		t.Errorf("leaders, one after the other (-want +got):\n%s", diff)
 	}
 }

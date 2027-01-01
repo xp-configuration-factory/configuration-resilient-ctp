@@ -92,6 +92,14 @@ func (h heartbeatParameters) pollInterval() time.Duration {
 	return min(max(left/10, time.Minute), 10*time.Minute).Truncate(time.Second)
 }
 
+// pollJitter is the longest time that a provider with the default poll interval
+// adds to the one of a resource.
+const pollJitter = 30 * time.Second
+
+// longestPoll is the time in which the provider has read every peer's heartbeat
+// once.
+func (h heartbeatParameters) longestPoll() time.Duration { return h.pollInterval() + pollJitter }
+
 // heartbeat is the resource in the cloud of a member. Its account, subscription
 // or project is the one of the ProviderConfig. It gets the annotations beside its
 // external name.

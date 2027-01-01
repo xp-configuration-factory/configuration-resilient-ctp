@@ -468,7 +468,7 @@ func roleCases() []testCase {
 		// The highest priority leads.
 		behindUserGslb(testCase{
 			name: "active-active-roundrobin-highest-priority-leads",
-			xr:   smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}),
+			xr:   withStatus(smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}), hasRead()),
 			want: []object{role(memberA, "leader")},
 		}, oneOfThreeGeos("1.1.1.1")),
 

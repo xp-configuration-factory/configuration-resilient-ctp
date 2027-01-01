@@ -29,6 +29,16 @@ const (
 // alwaysFresh makes every heartbeat count as alive that has a time.
 var alwaysFresh = object{"freshnessTTLSeconds": 999999999}
 
+// leading is the prior status of a member that leads and has just run. Without
+// it, the member with the lowest number first waits until it has read its peers.
+func leading() object { return object{"role": "leader", "selfHeartbeatEpoch": farFuture} }
+
+// hasRead is the prior status of a member with the lowest number that has waited
+// for long enough to have read its peers.
+func hasRead() object {
+	return object{"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "1"}
+}
+
 const (
 	// namespace has the composite resource in the cases that use composite.
 	namespace = "resilience"

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -54,6 +55,10 @@ func xr(t *testing.T, spec, status obj) *fnv1.Resource {
 		"status":     status,
 	})
 }
+
+// leading is the status of a member that leads and has just run. Without it, the
+// first member of a set waits at first until it has read the others.
+func leading() obj { return obj{"role": "leader", "selfHeartbeatEpoch": now} }
 
 // noCloud is for the cases that don't read one.
 type noCloud struct{}
@@ -309,7 +314,7 @@ func TestLookups(t *testing.T) {
 			spec["k8gb"] = obj{"install": tc.install}
 			spec["gslb"].(obj)["manage"] = !tc.unmanage
 			req := &fnv1.RunFunctionRequest{Observed: &fnv1.State{
-				Composite: xr(t, spec, nil), Resources: map[string]*fnv1.Resource{},
+				Composite: xr(t, spec, leading()), Resources: map[string]*fnv1.Resource{},
 			}}
 			for n, o := range tc.observed {
 				req.Observed.Resources[n] = mustResource(t, o)
@@ -421,7 +426,7 @@ func TestGslbOfTheUser(t *testing.T) {
 			spec := set()
 			spec["k8gb"] = obj{"install": tc.install}
 			spec["gslb"].(obj)["manage"] = tc.manage
-			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, spec, nil)}}, tc.cluster...)
+			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, spec, leading())}}, tc.cluster...)
 			if got := status(rsp)["reason"]; got != tc.want {
 				t.Errorf("reason:\nwant %s\ngot  %v", tc.want, got)
 			}
@@ -433,16 +438,19 @@ func TestGslbOfTheUser(t *testing.T) {
 func TestLeadershipChange(t *testing.T) {
 	const reason = ": GSLB healthy+active and no higher-priority peer blocking"
 	cases := map[string]struct {
-		role string
-		want []string
+		status obj
+		want   []string
 	}{
-		"FirstRun":  {"", []string{"NORMAL: leadership change: a none -> leader (policy ['*'])" + reason}},
-		"TakesOver": {"standby", []string{"NORMAL: leadership change: a standby -> leader (policy ['*'])" + reason}},
-		"Stays":     {"leader", nil},
+		"FirstRun": {nil, []string{"NORMAL: leadership change: a none -> standby (policy ['Observe'])" +
+			": waiting to read the other members' heartbeats again: 0s/90s"}},
+		"StillWaits": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "promotionCandidateSince": strconv.Itoa(now - 60)}, nil},
+		"TakesOver": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "promotionCandidateSince": strconv.Itoa(now - 120)},
+			[]string{"NORMAL: leadership change: a standby -> leader (policy ['*'])" + reason}},
+		"Stays": {leading(), nil},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, set(), obj{"role": tc.role})}})
+			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, set(), tc.status)}})
 			if diff := cmp.Diff(tc.want, messages(rsp)); diff != "" {
 				t.Errorf("results (-want +got):\n%s", diff)
 			}
@@ -550,7 +558,7 @@ func TestErrors(t *testing.T) {
 // What earlier pipeline steps desire is added to, never replaced.
 func TestEarlierStepsAreKept(t *testing.T) {
 	rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{
-		Observed: &fnv1.State{Composite: xr(t, set(), nil)},
+		Observed: &fnv1.State{Composite: xr(t, set(), leading())},
 		Desired: &fnv1.State{
 			Composite: mustResource(t, obj{"status": obj{"earlier": "kept"}}),
 			Resources: map[string]*fnv1.Resource{"earlier": mustResource(t, obj{"apiVersion": "v1", "kind": "ConfigMap"})},

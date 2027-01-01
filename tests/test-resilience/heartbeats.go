@@ -95,9 +95,10 @@ func setOfThreeClouds(name string, me member, peers ...member) testCase {
 		heartbeats = append(heartbeats, heartbeat{owner: p, providerConfig: config}.peer())
 	}
 	return testCase{
-		name: name,
-		xr:   xr,
-		want: alsoStatus(nothingBut(xr, heartbeats...), status{role: "leader", reason: leads, peers: peersIn(unreadable, peers...)}),
+		name:  name,
+		xr:    xr,
+		want:  alsoStatus(nothingBut(xr, heartbeats...), status{role: "leader", reason: leads, peers: peersIn(unreadable, peers...)}),
+		prior: leading(),
 	}
 }
 
@@ -153,7 +154,7 @@ func pollInterval(name string, freshnessTTL, writeThrottle int, want string) tes
 	for _, p := range peers {
 		heartbeats = append(heartbeats, heartbeat{owner: p, pollInterval: want}.peer())
 	}
-	return testCase{name: name, xr: xr, want: nothingBut(xr, heartbeats...)}
+	return testCase{name: name, xr: xr, want: nothingBut(xr, heartbeats...), prior: leading()}
 }
 
 // A throttle is a case of a leader that finds its own heartbeat.

@@ -67,9 +67,8 @@ spec:
                 it is alive, and also when its heartbeat can't be read. With a
                 Gslb and gslb.strategy failover it is in the way only while it
                 is alive as leader. One with a higher number is in the way only
-                while it is alive as leader. A member that has a lower number
-                above it also waits before it starts to lead, see
-                failback.hysteresisPeriods.
+                while it is alive as leader. A member also waits before it
+                starts to lead, see failback.hysteresisPeriods.
               required:
                 - identity
                 - members
@@ -553,10 +552,8 @@ spec:
                         of 180 it can, for less than a minute at a time. That is
                         shorter than the wait before a takeover, see
                         failback.hysteresisPeriods, so no other member takes
-                        over from it. Only the member with the lowest priority
-                        number doesn't wait: if it comes back in just that
-                        moment, both lead until the other one has read its
-                        heartbeat.
+                        over from it. The member with the lowest priority number
+                        can wait for less, and allows for that time instead.
                       default: 180
                       minimum: 30
                     writeThrottleSeconds:
@@ -628,7 +625,8 @@ spec:
                         No effect: the function doesn't read this field, and a
                         switch for it is NOT YET IMPLEMENTED. Failback is always
                         automatic: when the member with the lowest priority
-                        number comes back, it becomes the leader again.
+                        number comes back, it becomes the leader again, after
+                        the wait that hysteresisPeriods describes.
                       default: true
                     hysteresisPeriods:
                       type: integer
@@ -641,9 +639,23 @@ spec:
                         last the whole time, or the wait starts again.
 
                         It isn't a wait before failback. The member with the
-                        lowest number never waits: when it comes back, it leads
-                        as soon as it sees that the interim leader has stepped
-                        down.
+                        lowest number waits for something else before it starts
+                        to lead: until it can have read the heartbeats of the
+                        others again, since what it knows of them can be from
+                        before it was away. That takes the time between two
+                        reads, see heartbeat.read, plus 30 seconds, so 90
+                        seconds with the default times. It starts when the
+                        member sees that the interim leader has stepped down, or
+                        that there is none. If the last known heartbeat of
+                        another member says leader, the age of that heartbeat
+                        also has to exceed heartbeat.freshnessTTLSeconds by as
+                        long. A new set gets its first leader after this wait
+                        too. With heartbeat.read directApi, or without other
+                        members, there is no wait. Nor is there one for a member
+                        that leads already, unless its control plane was away:
+                        its own heartbeat is older than this product, than
+                        heartbeat.freshnessTTLSeconds and than
+                        heartbeat.writeThrottleSeconds plus 120 seconds.
 
                         A member that has taken over stays leader as long as its
                         own heartbeat isn't older than this product or
@@ -697,10 +709,9 @@ spec:
                 promotionCandidateSince:
                   type: string
                   description: >-
-                    Since when this member has been waiting to take over from
-                    one with a lower priority number, in seconds since the
-                    epoch. Empty when it isn't waiting. See
-                    failback.hysteresisPeriods.
+                    Since when this member has been waiting to lead while no
+                    other member is in its way, in seconds since the epoch.
+                    Empty when it isn't waiting. See failback.hysteresisPeriods.
                 reason:
                   type: string
                   description: >-
