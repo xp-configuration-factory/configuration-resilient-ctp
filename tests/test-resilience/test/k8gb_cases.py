@@ -12,7 +12,8 @@ from .fixtures import (
 
 NLB = {"service.beta.kubernetes.io/aws-load-balancer-type": "nlb"}
 DEFAULT_ZONES = [{"parentZone": "example.com",
-                  "loadBalancedZone": "cloud.example.com", "negTTL": 30}]
+                  "loadBalancedZone": "cloud.example.com",
+                  "dnsZoneNegTTL": 30}]
 
 
 def nginx_release(*, annotations, **kw):
@@ -68,11 +69,19 @@ ME = member("cp-a", "aws", 1, region="eu-north-1")
 AZURE = member("cp-az", "azure", 1, region="eastus")
 GCP = member("cp-gcp", "gcp", 1, region="us-east4", geo="na")
 
+# The zones of a composite resource, and the same ones as the chart's values: the
+# chart has another name for negTTL, and ignores an unknown key of a zone.
 ZONES = [
     {"parentZone": "example.org", "loadBalancedZone": "app.example.org",
      "negTTL": 45},
+    # negTTL has a default
+    {"parentZone": "example.net", "loadBalancedZone": "app.example.net"},
+]
+CHART_ZONES = [
+    {"parentZone": "example.org", "loadBalancedZone": "app.example.org",
+     "dnsZoneNegTTL": 45},
     {"parentZone": "example.net", "loadBalancedZone": "app.example.net",
-     "negTTL": 30},
+     "dnsZoneNegTTL": 30},
 ]
 BOTH = [nginx_release(annotations=NLB), k8gb_release("us", "", annotations=NLB)]
 
@@ -90,7 +99,8 @@ tests = [
         [nginx_release(annotations=NLB, provider_config="helm-eu"),
          k8gb_release(
              "us", "ap,eu,sa", annotations=NLB, provider_config="helm-eu",
-             version="v0.14.0", zones=ZONES, edge_dns=["9.9.9.9", "8.8.8.8"],
+             version="v0.14.0", zones=CHART_ZONES,
+             edge_dns=["9.9.9.9", "8.8.8.8"],
              log_level="warn", extdns={
                  "provider": {"name": "aws"},
                  "domainFilters": ["example.org", "example.net"],
@@ -101,10 +111,7 @@ tests = [
                      _secret_env("AWS_SESSION_TOKEN", "session_token",
                                  optional=True)]})],
         k8gb={"install": "always", "version": "v0.14.0",
-              "helmProviderConfigName": "helm-eu", "dnsZones": [
-                  ZONES[0],
-                  # negTTL has a default
-                  {k: v for k, v in ZONES[1].items() if k != "negTTL"}],
+              "helmProviderConfigName": "helm-eu", "dnsZones": ZONES,
               "edgeDNSServers": ["9.9.9.9", "8.8.8.8"], "logLevel": "warn",
               "dnsProvider": "aws", "extdnsCredentialsSecretName": "route53"},
         context=fetched_gslbs(SERVING)),

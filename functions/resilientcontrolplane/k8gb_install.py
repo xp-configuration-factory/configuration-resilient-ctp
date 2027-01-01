@@ -159,7 +159,7 @@ def build(identity: dict, members: list, k8gb: dict, namespace: str,
                 "deployRbac": True,
                 "clusterGeoTag": geo,
                 "extGslbClustersGeoTags": ",".join(ext_geos),
-                "dnsZones": dns_zones,
+                "dnsZones": [_chart_zone(z) for z in dns_zones],
                 "edgeDNSServers": edge_dns,
                 "log": {"format": "simple", "level": log_level},
                 "reconcileRequeueSeconds": 30,
@@ -178,6 +178,12 @@ def build(identity: dict, members: list, k8gb: dict, namespace: str,
     )
 
     return [(_NGINX, nginx), (_K8GB, k8gb_rel)]
+
+
+def _chart_zone(zone: dict) -> dict:
+    """A zone of spec.k8gb.dnsZones as the chart's values have it. The chart calls
+    negTTL dnsZoneNegTTL, and ignores an unknown key of a zone without an error."""
+    return {"dnsZoneNegTTL" if k == "negTTL" else k: v for k, v in zone.items()}
 
 
 def _lb_annotations(provider: str) -> dict:
