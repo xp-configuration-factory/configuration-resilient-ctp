@@ -15,7 +15,7 @@ AWS (SSM Parameter, ``ssm.aws.m.upbound.io/v1beta1``), Azure (Resource Group,
 ``azure.m.upbound.io/v1beta1``) and GCP (Cloud Storage Bucket,
 ``storage.gcp.m.upbound.io/v1beta1``) are implemented; only Alibaba raises until
 its phase (SPEC §5.1). The timestamp is read back from ``status.atProvider.tags``
-(``labels`` for GCP; kept provider-agnostic in ``read_peer``).
+(``labels`` for GCP; ``observed_tags`` makes that choice).
 """
 
 from dataclasses import dataclass
@@ -286,14 +286,18 @@ def read_peer_direct(member: dict, ts_tag: str, now: int, ttl: int, *,
     return _liveness_from_tags(member, tags, ts_tag, now, ttl)
 
 
+def observed_tags(provider: str, heartbeat: dict) -> dict:
+    """The tags of an observed heartbeat resource, a peer's or this control
+    plane's own: GCP has them in ``status.atProvider.labels``, AWS and Azure in
+    ``status.atProvider.tags``. Empty when there are none."""
+    at = heartbeat.get("status", {}).get("atProvider", {}) or {}
+    field = "labels" if provider == "gcp" else "tags"
+    return at.get(field, {}) or {}
+
+
 def read_peer(member: dict, observed: dict, ts_tag: str, now: int,
               ttl: int) -> PeerLiveness:
-    """Read a peer's liveness from its observed heartbeat resource's
-    ``status.atProvider.tags``."""
-    name = peer_hb_resource_name(member["id"])
-    obs = observed.get(name, {})
-    at = obs.get("status", {}).get("atProvider", {}) or {}
-    # GCP stores the heartbeat in labels; AWS/Azure in tags.
-    field = "labels" if member.get("provider") == "gcp" else "tags"
-    tags = at.get(field, {}) or {}
+    """Read a peer's liveness from its observed heartbeat resource."""
+    obs = observed.get(peer_hb_resource_name(member["id"]), {})
+    tags = observed_tags(member.get("provider"), obs)
     return _liveness_from_tags(member, tags, ts_tag, now, ttl)

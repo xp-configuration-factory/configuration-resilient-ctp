@@ -204,10 +204,8 @@ def _compose(req, rsp):
 
     # 4a. Own heartbeat, throttled: reuse the previous epoch if it is still
     # within the throttle window AND the role hasn't changed.
-    prev = (
-        observed.get(SELF_HB, {})
-        .get("status", {}).get("atProvider", {}).get("tags", {}) or {}
-    )
+    prev = heartbeat.observed_tags(identity["provider"],
+                                   observed.get(SELF_HB, {}))
     prev_epoch = as_int(prev.get(ts_tag), 0)
     prev_role = prev.get(ROLE_TAG, "")
     if prev_epoch and (now - prev_epoch) < throttle and prev_role == decision.role:

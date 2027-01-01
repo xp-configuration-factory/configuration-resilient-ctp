@@ -97,7 +97,7 @@ tests = [
 
 # The write throttle: a recent heartbeat with the same role stays as it is, so
 # that a reconcile doesn't change the object. Another role is written at once.
-for _member in (AWS, AZURE):
+for _member in (AWS, AZURE, GCP):
     _cloud = _member["provider"]
     tests += [
         _throttle(f"{_cloud}-heartbeat-recent-is-kept", _member,
