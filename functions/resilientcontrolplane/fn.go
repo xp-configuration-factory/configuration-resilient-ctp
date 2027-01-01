@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/durationpb"
 
 	"github.com/crossplane/function-sdk-go/errors"
 	"github.com/crossplane/function-sdk-go/logging"
@@ -53,8 +54,9 @@ func (f *Function) RunFunction(ctx context.Context, req *fnv1.RunFunctionRequest
 
 const errRun = "resilience function error"
 
-// write adds the composed resources and the status to what earlier pipeline
-// steps desire. On an error the response's desired state stays as it was.
+// write adds the composed resources, the status and the resources to look up to
+// what earlier pipeline steps desire. On an error the response's desired state
+// stays as it was.
 func write(rsp *fnv1.RunFunctionResponse, req *fnv1.RunFunctionRequest, out *output) error {
 	desired, err := request.GetDesiredComposedResources(req)
 	if err != nil {
@@ -83,5 +85,13 @@ func write(rsp *fnv1.RunFunctionResponse, req *fnv1.RunFunctionRequest, out *out
 		return errors.Wrap(err, "cannot set desired composite resource")
 	}
 	rsp.Desired = next.GetDesired()
+	if len(out.lookups) > 0 {
+		rsp.Requirements = &fnv1.Requirements{Resources: out.lookups}
+	}
+	if out.partial {
+		// Crossplane calls again at once. A cache of responses must not answer that
+		// call with this one, or everything that isn't in it would be deleted.
+		rsp.Meta.Ttl = durationpb.New(0)
+	}
 	return nil
 }

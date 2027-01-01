@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"slices"
 	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -29,14 +30,18 @@ type input struct {
 	// seconds.
 	heartbeatEpoch int
 
-	// k8gbInstalled is true once anything that comes with the k8gb of this XR is
-	// there.
+	lookups lookups
+
+	// k8gbInstalled is true once this XR has composed anything that comes with a
+	// k8gb of its own.
 	k8gbInstalled bool
-	// gslbCRD is true once the cluster knows the kind Gslb: the k8gb of this XR is
-	// ready, or there is a Gslb.
+	// gslbCRD is true once the k8gb of this XR has brought the kind Gslb: it is
+	// ready, or the XR's Gslb is there.
 	gslbCRD bool
 }
 
+// newInput returns only the lookups and what they need while an answer is
+// missing.
 func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, direct *directReader) (*input, error) {
 	oxr, err := request.GetObservedCompositeResource(req)
 	if err != nil {
@@ -54,6 +59,10 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 	if err != nil {
 		return nil, errors.Wrap(err, "cannot get observed composed resources")
 	}
+	answers, err := request.GetRequiredResources(req)
+	if err != nil {
+		return nil, errors.Wrap(err, "cannot get required resources")
+	}
 
 	in := &input{
 		parameters: p,
@@ -63,12 +72,26 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 		prior:     prior,
 	}
 
-	ownGslb, hasGslb := observed[keyGslb]
-	gslbs := fetchedGslbs(req)
-	if hasGslb && ownGslb.Resource.GetKind() == "Gslb" {
-		gslbs = append(gslbs, ownGslb.Resource.Object)
+	for _, name := range []resource.Name{keyIngressNginx, keyK8gbOperator, keyGslb} {
+		in.k8gbInstalled = in.k8gbInstalled || isComposed(oxr, observed, name)
 	}
-	in.signal = readGslbs(gslbs, p.gslb.hostname)
+	in.lookups = lookUp(p, in.namespace, in.k8gbInstalled, answers)
+	if in.lookups.pending {
+		return in, nil
+	}
+	var ownGslb map[string]any
+	if o, ok := observed[keyGslb]; ok {
+		ownGslb = o.Resource.Object
+	}
+	operator, hasOperator := observed[keyK8gbOperator]
+	// Not isComposed: the XR still lists its Gslb after the CRD is gone, and to
+	// compose it then fails.
+	in.gslbCRD = ownGslb != nil || hasOperator && hasTrueCondition(operator.Resource.Object, "Ready")
+
+	in.signal = readGslbs(ownGslb, in.lookups.gslbs, p.gslb.hostname)
+	if !in.signal.found {
+		in.signal.missing = whyNoGslb(in)
+	}
 
 	members := p.otherMembers()
 	tags := make([]map[string]string, len(members))
@@ -86,18 +109,26 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 	in.decision = decide(p, in.signal, in.peers, prior, now)
 	own := observedTags(observed, keyOwnHeartbeat, p.identity.provider)
 	in.heartbeatEpoch = heartbeatEpoch(own, p.heartbeat, in.decision.role, now)
-
-	_, hasOperator := observed[keyK8gbOperator]
-	_, hasNginx := observed[keyIngressNginx]
-	in.k8gbInstalled = hasOperator || hasNginx || hasGslb
-	in.gslbCRD = in.signal.found || hasOperator && isReady(observed[keyK8gbOperator].Resource.Object)
 	return in, nil
 }
 
-func isReady(object map[string]any) bool {
+// isComposed says whether this XR has composed the resource. A resource can be
+// missing from what is observed for a moment. The XR still lists it then.
+func isComposed(oxr *resource.Composite, observed map[resource.Name]resource.ObservedComposed, name resource.Name) bool {
+	if _, ok := observed[name]; ok {
+		return true
+	}
+	refs, _, _ := unstructured.NestedSlice(oxr.Resource.Object, "spec", "crossplane", "resourceRefs")
+	return slices.ContainsFunc(refs, func(ref any) bool {
+		m, _ := ref.(map[string]any)
+		return m["name"] == string(name) // see toComposedResources
+	})
+}
+
+func hasTrueCondition(object map[string]any, conditionType string) bool {
 	conditions, _, _ := unstructured.NestedSlice(object, "status", "conditions")
 	for _, c := range conditions {
-		if m, _ := c.(map[string]any); m["type"] == "Ready" && m["status"] == "True" {
+		if m, _ := c.(map[string]any); m["type"] == conditionType && m["status"] == "True" {
 			return true
 		}
 	}

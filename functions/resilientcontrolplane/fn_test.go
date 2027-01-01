@@ -6,16 +6,20 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/testing/protocmp"
+	"k8s.io/utils/ptr"
 
 	"github.com/crossplane/function-sdk-go/errors"
 	"github.com/crossplane/function-sdk-go/logging"
 	fnv1 "github.com/crossplane/function-sdk-go/proto/v1"
 	"github.com/crossplane/function-sdk-go/resource"
+	"github.com/crossplane/function-sdk-go/response"
 )
 
 type obj = map[string]any
@@ -58,7 +62,7 @@ func (noCloud) readTags(context.Context, member) (map[string]string, error) {
 	return nil, errors.New("this case reads no cloud")
 }
 
-func run(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest) *fnv1.RunFunctionResponse {
+func call(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest) *fnv1.RunFunctionResponse {
 	t.Helper()
 	log := logging.NewNopLogger()
 	f := &Function{log: log, now: func() time.Time { return at(now) }, direct: &directReader{log: log, cloud: cloud}}
@@ -67,6 +71,93 @@ func run(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest) *fnv1.RunF
 		t.Fatal(err)
 	}
 	return rsp
+}
+
+// run calls the function as Crossplane does on a control plane that has the
+// objects in cluster: again with what it has asked for, until it asks for the
+// same again.
+func run(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest, cluster ...obj) *fnv1.RunFunctionResponse {
+	t.Helper()
+	rsp, _ := runCounting(t, cloud, req, cluster...)
+	return rsp
+}
+
+func runCounting(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest, cluster ...obj) (last *fnv1.RunFunctionResponse, calls int) {
+	t.Helper()
+	req = proto.Clone(req).(*fnv1.RunFunctionRequest)
+	var before *fnv1.Requirements
+	for calls = 1; calls <= 6; calls++ {
+		rsp := call(t, cloud, req)
+		if len(fatal(rsp)) > 0 || proto.Equal(rsp.GetRequirements(), before) {
+			return rsp, calls
+		}
+		// What is returned here is never used, so a cache of responses may not keep
+		// it: it would answer the next call with it.
+		if ttl := rsp.GetMeta().GetTtl(); ttl == nil || ttl.AsDuration() != 0 {
+			t.Errorf("TTL while an answer is missing: want 0, got %v", ttl)
+		}
+		if got := messages(rsp); len(got) > 0 {
+			t.Errorf("results while an answer is missing: %v", got)
+		}
+		before = rsp.GetRequirements()
+		req.RequiredResources = map[string]*fnv1.Resources{}
+		for name, selector := range before.GetResources() {
+			req.RequiredResources[name] = fetch(t, selector, cluster)
+		}
+	}
+	t.Fatal("the function never stops asking for something else")
+	return nil, 0
+}
+
+// fetch answers as Crossplane does: to ask for a kind that the control plane
+// doesn't serve is an error, and nil means that there is no such object.
+func fetch(t *testing.T, s *fnv1.ResourceSelector, cluster []obj) *fnv1.Resources {
+	t.Helper()
+	if s.GetKind() != "CustomResourceDefinition" && !slices.ContainsFunc(cluster, func(o obj) bool { return servesGslbs(o) }) {
+		t.Fatalf("no matches for kind %q in version %q", s.GetKind(), s.GetApiVersion())
+	}
+	var found []*fnv1.Resource
+	for _, o := range cluster {
+		metadata := o["metadata"].(obj)
+		if o["apiVersion"] != s.GetApiVersion() || o["kind"] != s.GetKind() ||
+			s.GetMatchName() != "" && metadata["name"] != s.GetMatchName() ||
+			s.Namespace != nil && metadata["namespace"] != s.GetNamespace() {
+			continue
+		}
+		found = append(found, mustResource(t, o))
+	}
+	if s.GetMatchName() != "" && found == nil {
+		return nil
+	}
+	return &fnv1.Resources{Items: found}
+}
+
+func fatal(rsp *fnv1.RunFunctionResponse) []string {
+	return slices.DeleteFunc(messages(rsp), func(m string) bool { return !strings.HasPrefix(m, "FATAL: ") })
+}
+
+// crd is the CRD of the Gslbs, which every k8gb brings.
+func crd(established string, served bool) obj {
+	return obj{
+		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+		"metadata": obj{"name": "gslbs.k8gb.absa.oss"},
+		"spec":     obj{"versions": []any{obj{"name": "v1alpha1", "served": true}, obj{"name": "v1beta1", "served": served}}},
+		"status":   obj{"conditions": []any{obj{"type": "NamesAccepted", "status": "True"}, obj{"type": "Established", "status": established}}},
+	}
+}
+
+// userGslb is a Gslb that the XR didn't make.
+func userGslb(namespace, name, host, health string) obj {
+	return obj{
+		"apiVersion": "k8gb.absa.oss/v1beta1", "kind": "Gslb",
+		"metadata": obj{"name": name, "namespace": namespace},
+		"spec":     obj{"ingress": obj{"rules": []any{obj{"host": host}}}},
+		"status": obj{
+			"serviceHealth":  obj{host: health},
+			"healthyRecords": obj{host: []any{"192.0.2.1"}},
+			"loadBalancer":   obj{"exposedIps": []any{"192.0.2.1"}},
+		},
+	}
 }
 
 func names(rsp *fnv1.RunFunctionResponse) []string {
@@ -105,13 +196,14 @@ func TestGates(t *testing.T) {
 	}
 	own := obj{"apiVersion": "k8gb.absa.oss/v1beta1", "kind": "Gslb"}
 	everything := obj{"k8gb-nginx-ingress": releaseOf("False"), "k8gb-operator": releaseOf("False"), "gslb-app": own}
-	someoneElses := obj{"gslbs": []any{own}}
+	k8gbThere := []obj{crd("True", true)}
 
 	cases := map[string]struct {
 		install  string
 		unmanage bool
 		observed obj
-		fetched  obj
+		listed   []string // in the XR's resourceRefs
+		cluster  []obj
 		want     [][]string
 	}{
 		"AutoAtFirst":             {install: "auto", want: [][]string{releaseNames}},
@@ -119,15 +211,97 @@ func TestGates(t *testing.T) {
 		"AutoReady":               {install: "auto", observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames, gslbNames}},
 		"AutoOnlyNginxReady":      {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, want: [][]string{releaseNames}},
 		"AutoReadyUnmanaged":      {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames}},
-		"AutoSomeoneElses":        {install: "auto", fetched: someoneElses, want: [][]string{gslbNames}},
-		"AutoOnlyOperatorStaysOn": {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, fetched: someoneElses, want: [][]string{releaseNames, gslbNames}},
-		"AutoOnlyNginxStaysOn":    {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, fetched: someoneElses, want: [][]string{releaseNames, gslbNames}},
-		"AutoOnlyGslbStaysOn":     {install: "auto", observed: obj{"gslb-app": own}, want: [][]string{releaseNames, gslbNames}},
+		"AutoUnmanaged":           {install: "auto", unmanage: true, want: [][]string{releaseNames}},
+		"AutoSomeoneElses":        {install: "auto", cluster: k8gbThere, want: nil},
+		"AutoSomeoneElsesIsNew":   {install: "auto", cluster: []obj{crd("False", true)}, want: nil},
+		"AutoOnlyOperatorStaysOn": {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoOnlyNginxStaysOn":    {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoOnlyGslbStaysOn":     {install: "auto", observed: obj{"gslb-app": own}, cluster: k8gbThere, want: [][]string{releaseNames, gslbNames}},
+		"AutoUnmanagedStaysOn":    {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		// Nothing is observed for a moment, but the XR lists what it has composed.
+		"AutoListedOperatorStaysOn": {install: "auto", listed: []string{"heartbeat-self", "k8gb-operator"}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoListedNginxStaysOn":    {install: "auto", listed: []string{"k8gb-nginx-ingress"}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoListedGslbStaysOn":     {install: "auto", listed: []string{"gslb-app"}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoListedOthers":          {install: "auto", listed: []string{"heartbeat-self", "heartbeat-peer-b"}, cluster: k8gbThere, want: nil},
 		// Every gate is closed again, and everything stays.
-		"AutoEverythingStays": {install: "auto", observed: everything, want: [][]string{releaseNames, gslbNames}},
-		"AlwaysSomeoneElses":  {install: "always", fetched: someoneElses, want: [][]string{releaseNames, gslbNames}},
+		"AutoEverythingStays": {install: "auto", observed: everything, cluster: k8gbThere, want: [][]string{releaseNames, gslbNames}},
+		"AlwaysSomeoneElses":  {install: "always", cluster: k8gbThere, want: [][]string{releaseNames}},
 		"NeverAtFirst":        {install: "never", want: nil},
-		"NeverAfterwards":     {install: "never", observed: everything, want: [][]string{gslbNames}},
+		"NeverSomeoneElses":   {install: "never", cluster: k8gbThere, want: nil},
+		// The CRD went with k8gb, and the XR still lists the Gslb. To compose it
+		// again would fail.
+		"NeverUninstalled": {install: "never", listed: []string{"gslb-app"}, want: nil},
+		"NeverAfterwards":  {install: "never", observed: everything, want: [][]string{gslbNames}},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spec := set()
+			spec["k8gb"] = obj{"install": tc.install}
+			spec["gslb"].(obj)["manage"] = !tc.unmanage
+			var refs []any
+			for _, n := range tc.listed {
+				refs = append(refs, obj{"name": n})
+			}
+			spec["crossplane"] = obj{"resourceRefs": refs}
+			req := &fnv1.RunFunctionRequest{Observed: &fnv1.State{
+				Composite: xr(t, spec, nil), Resources: map[string]*fnv1.Resource{},
+			}}
+			for n, o := range tc.observed {
+				req.Observed.Resources[n] = mustResource(t, o)
+			}
+			rsp := run(t, noCloud{}, req, tc.cluster...)
+			if diff := cmp.Diff(sorted(append(tc.want, heartbeatNames)...), names(rsp)); diff != "" {
+				t.Errorf("composed (-want +got):\n%s", diff)
+			}
+			for n, r := range rsp.GetDesired().GetResources() {
+				metadata := r.GetResource().AsMap()["metadata"].(obj)
+				if metadata["name"] != n || metadata["namespace"] != "team-a" {
+					t.Errorf("%s: metadata is %v", n, metadata)
+				}
+				if r.GetReady() != fnv1.Ready_READY_UNSPECIFIED {
+					t.Errorf("%s: readiness is set, want it left to a later step", n)
+				}
+			}
+		})
+	}
+}
+
+// What the function asks Crossplane for, and in how many calls. Crossplane allows
+// six, and fails the pipeline when it is asked for a kind that isn't there, as
+// fetch does.
+func TestLookups(t *testing.T) {
+	theCRD := &fnv1.ResourceSelector{
+		ApiVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition",
+		Match: &fnv1.ResourceSelector_MatchName{MatchName: "gslbs.k8gb.absa.oss"},
+	}
+	// The set of labels is empty but there: without any, Crossplane 2.0 refuses
+	// the selector.
+	theGslbs := &fnv1.ResourceSelector{
+		ApiVersion: "k8gb.absa.oss/v1beta1", Kind: "Gslb", Namespace: ptr.To("team-a"),
+		Match: &fnv1.ResourceSelector_MatchLabels{MatchLabels: &fnv1.MatchLabels{}},
+	}
+	onlyCRD := map[string]*fnv1.ResourceSelector{"gslb-crd": theCRD}
+	both := map[string]*fnv1.ResourceSelector{"gslb-crd": theCRD, "gslbs": theGslbs}
+	operator := obj{"k8gb-operator": obj{"apiVersion": "helm.m.crossplane.io/v1beta1", "kind": "Release"}}
+
+	cases := map[string]struct {
+		install  string
+		unmanage bool
+		observed obj
+		cluster  []obj
+		want     map[string]*fnv1.ResourceSelector
+		calls    int
+	}{
+		"UnmanagedWithoutK8gb":       {install: "never", unmanage: true, want: onlyCRD, calls: 2},
+		"UnmanagedWithK8gb":          {install: "never", unmanage: true, cluster: []obj{crd("True", true)}, want: both, calls: 3},
+		"UnmanagedWithK8gbOfItsOwn":  {install: "auto", unmanage: true, observed: operator, cluster: []obj{crd("True", true)}, want: both, calls: 3},
+		"UnmanagedNotYetEstablished": {install: "never", unmanage: true, cluster: []obj{crd("False", true)}, want: onlyCRD, calls: 2},
+		"UnmanagedVersionNotServed":  {install: "never", unmanage: true, cluster: []obj{crd("True", false)}, want: onlyCRD, calls: 2},
+		"AutoWithoutK8gb":            {install: "auto", want: onlyCRD, calls: 2},
+		"AutoWithK8gb":               {install: "auto", cluster: []obj{crd("True", true)}, want: onlyCRD, calls: 2},
+		"AutoWithK8gbOfItsOwn":       {install: "auto", observed: operator, cluster: []obj{crd("True", true)}, calls: 1},
+		"Never":                      {install: "never", cluster: []obj{crd("True", true)}, calls: 1},
+		"Always":                     {install: "always", cluster: []obj{crd("True", true)}, calls: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -140,21 +314,116 @@ func TestGates(t *testing.T) {
 			for n, o := range tc.observed {
 				req.Observed.Resources[n] = mustResource(t, o)
 			}
-			if tc.fetched != nil {
-				req.Context = mustResource(t, obj{"apiextensions.crossplane.io/extra-resources": tc.fetched}).GetResource()
+			rsp, calls := runCounting(t, noCloud{}, req, tc.cluster...)
+			if diff := cmp.Diff(tc.want, rsp.GetRequirements().GetResources(), protocmp.Transform()); diff != "" {
+				t.Errorf("requirements (-want +got):\n%s", diff)
 			}
-			rsp := run(t, noCloud{}, req)
-			if diff := cmp.Diff(sorted(append(tc.want, heartbeatNames)...), names(rsp)); diff != "" {
-				t.Errorf("composed (-want +got):\n%s", diff)
+			if calls != tc.calls {
+				t.Errorf("calls: want %d, got %d", tc.calls, calls)
 			}
-			for n, r := range rsp.GetDesired().GetResources() {
-				metadata := r.GetResource().AsMap()["metadata"].(obj)
-				if metadata["name"] != n || metadata["namespace"] != "team-a" {
-					t.Errorf("%s: metadata is %v", n, metadata)
-				}
-				if r.GetReady() != fnv1.Ready_READY_UNSPECIFIED {
-					t.Errorf("%s: readiness is set, want it left to a later step", n)
-				}
+			if s := status(rsp); s["role"] != "leader" {
+				t.Errorf("status: want a role at the end, got %v", s)
+			}
+			if got := rsp.GetMeta().GetTtl().AsDuration(); got != response.DefaultTTL {
+				t.Errorf("TTL at the end: want %v, got %v", response.DefaultTTL, got)
+			}
+		})
+	}
+}
+
+// While an answer is missing nothing is composed or decided, and no cloud is
+// read: Crossplane uses only the last response.
+func TestNothingButLookupsAtFirst(t *testing.T) {
+	spec := set()
+	spec["gslb"].(obj)["manage"] = false
+	spec["heartbeat"] = obj{"read": "directApi"}
+	req := &fnv1.RunFunctionRequest{
+		Observed: &fnv1.State{Composite: xr(t, spec, nil)},
+		Desired:  &fnv1.State{Resources: map[string]*fnv1.Resource{"earlier": mustResource(t, obj{"apiVersion": "v1", "kind": "ConfigMap"})}},
+	}
+	reads := &countedReads{}
+	rsp := call(t, reads, req)
+	if diff := cmp.Diff([]string{"earlier"}, names(rsp)); diff != "" {
+		t.Errorf("composed (-want +got):\n%s", diff)
+	}
+	if s := status(rsp); s != nil {
+		t.Errorf("status: want none, got %v", s)
+	}
+	if n := reads.n.Load(); n != 0 {
+		t.Errorf("reads of a cloud: want none, got %d", n)
+	}
+	run(t, reads, req, crd("True", true))
+	if n := reads.n.Load(); n != 2 {
+		t.Errorf("reads of a cloud in all calls: want one per peer, got %d", n)
+	}
+}
+
+type countedReads struct{ n atomic.Int32 }
+
+func (c *countedReads) readTags(context.Context, member) (map[string]string, error) {
+	c.n.Add(1)
+	return nil, errors.New("not found")
+}
+
+// Crossplane may already know from the last reconcile what the function will ask
+// for. Everything is done in the first call then.
+func TestAnswersFromTheStart(t *testing.T) {
+	spec := set()
+	spec["gslb"].(obj)["manage"] = false
+	rsp := call(t, noCloud{}, &fnv1.RunFunctionRequest{
+		Observed: &fnv1.State{Composite: xr(t, spec, nil)},
+		RequiredResources: map[string]*fnv1.Resources{
+			"gslb-crd": {Items: []*fnv1.Resource{mustResource(t, crd("True", true))}},
+			"gslbs":    {Items: []*fnv1.Resource{mustResource(t, userGslb("team-a", "shop", "app.example.com", "Unhealthy"))}},
+		},
+	})
+	if s := status(rsp); s["role"] != "standby" {
+		t.Errorf("status: want the role of standby, got %v", s)
+	}
+}
+
+// Which Gslb decides, and what the reason says where none does.
+func TestGslbOfTheUser(t *testing.T) {
+	const (
+		host    = "app.example.com"
+		ill     = "GSLB not eligible (healthy=False, active=True)"
+		missing = reasonLeads + "; no Gslb for app.example.com found in namespace team-a"
+	)
+	gslbs := func(g ...obj) []obj { return append([]obj{crd("True", true)}, g...) }
+	cases := map[string]struct {
+		manage  bool
+		install string
+		cluster []obj
+		want    string
+	}{
+		"Healthy":   {install: "never", cluster: gslbs(userGslb("team-a", "shop", host, "Healthy")), want: reasonLeads},
+		"Unhealthy": {install: "never", cluster: gslbs(userGslb("team-a", "shop", host, "Unhealthy")), want: ill},
+		"AnotherHostname": {
+			install: "never", cluster: gslbs(userGslb("team-a", "shop", "other.example.com", "Unhealthy")), want: missing,
+		},
+		"AnotherNamespace": {install: "never", cluster: gslbs(userGslb("team-b", "shop", host, "Unhealthy")), want: missing},
+		"NoK8gb":           {install: "never", want: missing},
+		// Crossplane may list them in any order.
+		"TheFirstByName": {
+			install: "never", cluster: gslbs(userGslb("team-a", "b", host, "Healthy"), userGslb("team-a", "a", host, "Unhealthy")), want: ill,
+		},
+
+		// Only what the XR creates itself counts when it is to manage the Gslb.
+		"Managed": {manage: true, install: "never", cluster: gslbs(userGslb("team-a", "shop", host, "Unhealthy")), want: reasonLeads},
+		"ManagedOnSomeoneElsesK8gb": {
+			manage: true, install: "auto", cluster: gslbs(),
+			want: reasonLeads + "; no Gslb is created, because this package didn't install the k8gb that is there",
+		},
+		"ManagedBeforeK8gb": {manage: true, install: "auto", want: reasonLeads},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spec := set()
+			spec["k8gb"] = obj{"install": tc.install}
+			spec["gslb"].(obj)["manage"] = tc.manage
+			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, spec, nil)}}, tc.cluster...)
+			if got := status(rsp)["reason"]; got != tc.want {
+				t.Errorf("reason:\nwant %s\ngot  %v", tc.want, got)
 			}
 		})
 	}

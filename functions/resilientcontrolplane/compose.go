@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 
 	"github.com/crossplane/function-sdk-go/errors"
+	fnv1 "github.com/crossplane/function-sdk-go/proto/v1"
 	"github.com/crossplane/function-sdk-go/resource"
 	"github.com/crossplane/function-sdk-go/resource/composed"
 )
@@ -48,11 +49,15 @@ func defaultComponents() []component {
 func defaultDecorators() []decorator { return nil }
 
 // output is the result of a run: the composed resources, the XR's status by
-// field path, and messages for the user.
+// field path, messages for the user, and what Crossplane should look up.
 type output struct {
 	resources map[resource.Name]*resource.DesiredComposed
 	status    map[string]any
 	messages  []string
+	lookups   map[string]*fnv1.ResourceSelector
+	// partial is true when there is nothing but lookups, as the rest depends on
+	// their answers.
+	partial bool
 }
 
 func compose(in *input, components []component, decorators []decorator) (*output, error) {
@@ -64,7 +69,11 @@ func compose(in *input, components []component, decorators []decorator) (*output
 		return nil, err
 	}
 
-	out := &output{resources: map[resource.Name]*resource.DesiredComposed{}}
+	out := &output{resources: map[resource.Name]*resource.DesiredComposed{}, lookups: in.lookups.selectors}
+	if in.lookups.pending {
+		out.partial = true
+		return out, nil
+	}
 	if in.decision.role != in.prior.role {
 		out.messages = append(out.messages, leadershipChange(in))
 	}

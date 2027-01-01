@@ -121,7 +121,7 @@ func operatorReady() object {
 }
 
 // ownGslb is the composition's own Gslb, which the function reads from the
-// observed composed resources and not from the context.
+// observed composed resources without asking for it.
 func ownGslb(status object) object {
 	return object{
 		"apiVersion": gslbAPIVersion,
@@ -133,14 +133,14 @@ func ownGslb(status object) object {
 	}
 }
 
-// fetchedGslb is the context with a Gslb that someone else has made.
-func fetchedGslb(status object) map[string]object {
-	return contextWithGslbs(object{
-		"apiVersion": gslbAPIVersion,
-		"kind":       gslbKind,
-		"metadata":   object{"name": "app", "namespace": "default"},
-		"status":     status,
-	})
+// behindUserGslb turns gslb.manage off, and puts k8gb and a Gslb with the
+// verdict on the control plane.
+func behindUserGslb(c testCase, status object) testCase {
+	gslb := maps.Clone(c.xr["spec"].(object)["gslb"].(object))
+	gslb["manage"] = false
+	c.xr["spec"].(object)["gslb"] = gslb
+	c.cluster = k8gbWith(inNamespace("default", userGslb("app", hostname, status)))
+	return c
 }
 
 // ownHostname is the hostname in the cases with a Gslb or a k8gb of the
@@ -346,8 +346,8 @@ func roleCases() []testCase {
 			want: []object{role(memberA, "leader")},
 		},
 
-		// The composition's own Gslb decides too, although the context has none:
-		// it is unhealthy, so the member steps down.
+		// The composition's own Gslb decides too, without being asked for: it is
+		// unhealthy, so the member steps down.
 		{
 			name: "gslb-unhealthy-from-composed-observed",
 			xr: smallComposite(memberA, []member{memberA}, object{
@@ -364,30 +364,27 @@ func roleCases() []testCase {
 
 		// Healthy and active: the exposed addresses of this cluster are among the
 		// healthy records. The member leads.
-		{
-			name:    "gslb-healthy-active-leader",
-			xr:      smallComposite(memberA, []member{memberA}, nil),
-			want:    []object{role(memberA, "leader")},
-			context: fetchedGslb(servingGeo()),
-		},
+		behindUserGslb(testCase{
+			name: "gslb-healthy-active-leader",
+			xr:   smallComposite(memberA, []member{memberA}, nil),
+			want: []object{role(memberA, "leader")},
+		}, servingGeo()),
 
 		// Unhealthy: it steps down although there is no peer. This is the failure
 		// that the election is there for.
-		{
-			name:    "gslb-unhealthy-standby",
-			xr:      smallComposite(memberA, []member{memberA}, nil),
-			want:    []object{role(memberA, "standby")},
-			context: fetchedGslb(gslbStatus(object{hostname: unhealthy}, hostname, []string{}, []string{"1.2.3.4"})),
-		},
+		behindUserGslb(testCase{
+			name: "gslb-unhealthy-standby",
+			xr:   smallComposite(memberA, []member{memberA}, nil),
+			want: []object{role(memberA, "standby")},
+		}, gslbStatus(object{hostname: unhealthy}, hostname, []string{}, []string{"1.2.3.4"})),
 
 		// Healthy, but the traffic goes to another geo: the exposed addresses aren't
 		// among the healthy records. The passive geo of a failover is a standby.
-		{
-			name:    "gslb-healthy-not-active-standby",
-			xr:      smallComposite(memberA, []member{memberA}, nil),
-			want:    []object{role(memberA, "standby")},
-			context: fetchedGslb(gslbStatus(object{hostname: healthy}, hostname, []string{"9.9.9.9"}, []string{"1.2.3.4"})),
-		},
+		behindUserGslb(testCase{
+			name: "gslb-healthy-not-active-standby",
+			xr:   smallComposite(memberA, []member{memberA}, nil),
+			want: []object{role(memberA, "standby")},
+		}, gslbStatus(object{hostname: healthy}, hostname, []string{"9.9.9.9"}, []string{"1.2.3.4"})),
 
 		// --- A peer with a higher priority that is alive ----------------------
 		//
@@ -399,15 +396,14 @@ func roleCases() []testCase {
 		// failed over to this one. So this member takes over. If a living peer held
 		// it whatever the peer's role is, it would be a standby for good, and the
 		// set would have no leader.
-		{
+		behindUserGslb(testCase{
 			name: "promote-past-stepped-down-higher-peer",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"heartbeat": object{"freshnessTTLSeconds": 999999999, "writeThrottleSeconds": 1}, "failback": shortHysteresis,
 			}), candidateSince),
 			want:     []object{role(memberB, "leader")},
 			observed: []object{peerObserved(memberA, longAgo, "standby")},
-			context:  fetchedGslb(servingGeo()),
-		},
+		}, servingGeo()),
 
 		// A leader that died and comes back. It has the highest priority, and its
 		// status still says that it leads, but its own last heartbeat is old, far
@@ -429,15 +425,14 @@ func roleCases() []testCase {
 		// geo active. The heartbeat is the independent signal that prevents a second
 		// leader, so it is looked at before k8gb's. The hysteresis is over, so it is
 		// the peer's role that holds this member and not the time.
-		{
+		behindUserGslb(testCase{
 			name: "hold-standby-when-higher-peer-still-leader",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"heartbeat": object{"freshnessTTLSeconds": 999999999, "writeThrottleSeconds": 1}, "failback": shortHysteresis,
 			}), candidateSince),
 			want:     []object{role(memberB, "standby")},
 			observed: []object{peerObserved(memberA, longAgo, "leader")},
-			context:  fetchedGslb(servingGeo()),
-		},
+		}, servingGeo()),
 
 		// Without a Gslb only the priorities and the heartbeats decide. Nothing else
 		// says that there is one active geo only, so a living peer holds this member
@@ -451,7 +446,7 @@ func roleCases() []testCase {
 
 		// With roundRobin every healthy geo is active, so that this one is says
 		// nothing about the peer: it still holds this member.
-		{
+		behindUserGslb(testCase{
 			name: "roundrobin-holds-fresh-stepped-down-higher-peer",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"gslb":      gslbOn("roundRobin"),
@@ -460,8 +455,7 @@ func roleCases() []testCase {
 			}), candidateSince),
 			want:     []object{role(memberB, "standby")},
 			observed: []object{peerObserved(memberA, longAgo, "standby")},
-			context:  fetchedGslb(servingGeo()),
-		},
+		}, servingGeo()),
 
 		// --- All geos active, and exactly one leader --------------------------
 		//
@@ -472,28 +466,26 @@ func roleCases() []testCase {
 		// geos: us with priority 1, eu with 2 and ap with 3.
 
 		// The highest priority leads.
-		{
-			name:    "active-active-roundrobin-highest-priority-leads",
-			xr:      smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}),
-			want:    []object{role(memberA, "leader")},
-			context: fetchedGslb(oneOfThreeGeos("1.1.1.1")),
-		},
+		behindUserGslb(testCase{
+			name: "active-active-roundrobin-highest-priority-leads",
+			xr:   smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}),
+			want: []object{role(memberA, "leader")},
+		}, oneOfThreeGeos("1.1.1.1")),
 
 		// The one in the middle is active and doesn't lead, as the one above it is
 		// alive and leads.
-		{
+		behindUserGslb(testCase{
 			name: "active-active-roundrobin-active-but-not-leader",
 			xr: smallComposite(memberAzure, threeClouds, object{
 				"gslb": gslbOn("roundRobin"), "heartbeat": alwaysFresh,
 			}),
 			want:     []object{role(memberAzure, "standby")},
 			observed: []object{peerObserved(memberA, longAgo, "leader")},
-			context:  fetchedGslb(oneOfThreeGeos("2.2.2.2")),
-		},
+		}, oneOfThreeGeos("2.2.2.2")),
 
 		// The lowest doesn't take over while one above it is alive, whatever the
 		// role of that one is: the first leads, the second has stepped down.
-		{
+		behindUserGslb(testCase{
 			name: "active-active-geoip-lowest-priority-holds",
 			xr: smallComposite(memberGCP, threeClouds, object{
 				"gslb": gslbOn("geoip"), "heartbeat": alwaysFresh,
@@ -503,12 +495,11 @@ func roleCases() []testCase {
 				peerObserved(memberA, longAgo, "leader"),
 				peerObserved(memberAzure, longAgo, "standby"),
 			},
-			context: fetchedGslb(oneOfThreeGeos("3.3.3.3")),
-		},
+		}, oneOfThreeGeos("3.3.3.3")),
 
 		// Still one leader after the first has died: the second is alive and leads,
 		// so the third defers to it.
-		{
+		behindUserGslb(testCase{
 			name: "active-active-no-double-promote-after-failure",
 			xr: smallComposite(memberGCP, threeClouds, object{
 				"gslb": gslbOn("roundRobin"), "heartbeat": onlyRecent, "failback": shortHysteresis,
@@ -518,7 +509,6 @@ func roleCases() []testCase {
 				peerObserved(memberA, longAgo, "leader"),       // dead
 				peerObserved(memberAzure, farFuture, "leader"), // alive
 			},
-			context: fetchedGslb(oneOfThreeGeos("3.3.3.3")),
-		},
+		}, oneOfThreeGeos("3.3.3.3")),
 	}
 }

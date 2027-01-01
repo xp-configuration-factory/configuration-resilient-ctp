@@ -15,13 +15,15 @@ type electionCase struct {
 	spec     object // see composite
 	prior    object
 	observed []object
-	context  map[string]object
+	cluster  []object // Gslbs here are the user's: gslb.manage is false then
 	want     status
 }
 
 func (c electionCase) testCase() testCase {
-	// The composition makes no Gslb of its own here.
-	spec, gslb := object{}, object{"manage": false}
+	spec, gslb := object{}, object{}
+	if c.cluster != nil {
+		gslb["manage"] = false
+	}
 	maps.Copy(spec, c.spec)
 	if given, ok := c.spec["gslb"].(object); ok {
 		maps.Copy(gslb, given)
@@ -34,8 +36,19 @@ func (c electionCase) testCase() testCase {
 		want:     []object{compositeWith(xr, c.want), ownHeartbeat(c.me, c.want.role)},
 		prior:    c.prior,
 		observed: c.observed,
-		context:  c.context,
+		cluster:  c.cluster,
 	}
+}
+
+// otherGslb is a Gslb for another hostname, whose DNS answers lead to this geo.
+func otherGslb(name, health string) object {
+	const host = "other.example.com"
+	return userGslb(name, host, gslbStatus(object{host: health}, host, []string{"192.0.2.1"}, []string{"192.0.2.1"}))
+}
+
+func withoutHost(gslb object) object {
+	gslb["spec"].(object)["ingress"] = object{}
+	return gslb
 }
 
 func electionCases() []testCase {
@@ -80,7 +93,7 @@ func electionCases() []testCase {
 		{
 			name: "unhealthy-leader-steps-down", me: first, members: []member{first, second},
 			prior:   object{"role": "leader", "lastHandoffTime": handoff},
-			context: fetchedGslbs(active(object{hostname: healthy, "api.cloud.example.com": unhealthy})),
+			cluster: userGslbs(active(object{hostname: healthy, "api.cloud.example.com": unhealthy})),
 			want: status{
 				role: "standby", reason: "GSLB not eligible (healthy=False, active=True)",
 				unhealthy: true, peers: []peer{{second, unreadable}}, handoff: newTime,
@@ -133,17 +146,73 @@ func electionCases() []testCase {
 		// k8gb hasn't checked anything yet: that isn't healthy.
 		{
 			name: "gslb-without-a-verdict", me: first, members: []member{first},
-			context: fetchedGslbs(active(object{})),
+			cluster: userGslbs(active(object{})),
 			want:    status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
 		},
 
-		// Of several Gslbs the one that has the hostname counts.
+		// It says that the geo is healthy, and that the traffic goes elsewhere.
+		{
+			name: "gslb-healthy-and-passive", me: first, members: []member{first},
+			cluster: userGslbs(passive(object{hostname: healthy})),
+			want:    status{role: "standby", reason: "GSLB not eligible (healthy=True, active=False)", inactive: true},
+		},
+
+		// Of several Gslbs the one for the hostname counts, whatever the others say
+		// and wherever it is among them.
 		{
 			name: "gslb-of-the-hostname-counts", me: first, members: []member{first},
-			context: fetchedGslbs(
-				gslbStatus(object{"other.example.com": unhealthy}, "other.example.com", []string{"198.51.100.1"}, []string{"192.0.2.1"}),
-				serving()),
-			want: status{role: "leader", reason: leads},
+			cluster: k8gbWith(otherGslb("a-first", unhealthy), userGslb("shop", hostname, serving()), otherGslb("z-last", unhealthy)),
+			want:    status{role: "leader", reason: leads},
+		},
+		{
+			name: "gslb-of-the-hostname-counts-when-unhealthy", me: first, members: []member{first},
+			cluster: k8gbWith(
+				otherGslb("a-first", healthy), userGslb("shop", hostname, active(object{hostname: unhealthy})), otherGslb("z-last", healthy)),
+			want: status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+
+		// One that takes its hosts from an ingress of its own has the hostname only
+		// in what k8gb reports.
+		{
+			name: "gslb-with-the-hostname-in-its-status-counts", me: first, members: []member{first},
+			cluster: k8gbWith(withoutHost(userGslb("shop", "", active(object{hostname: unhealthy})))),
+			want:    status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+
+		// One for another hostname or in another namespace never counts. Without
+		// any the priorities and the heartbeats decide, and the reason says so.
+		{
+			name: "gslb-of-another-hostname-is-ignored", me: first, members: []member{first},
+			cluster: k8gbWith(otherGslb("shop", unhealthy)),
+			want:    status{role: "leader", reason: leads + noGslb},
+		},
+		{
+			name: "gslbs-of-other-hostnames-are-ignored", me: first, members: []member{first},
+			cluster: k8gbWith(otherGslb("blog", unhealthy), otherGslb("shop", healthy)),
+			want:    status{role: "leader", reason: leads + noGslb},
+		},
+		{
+			name: "gslb-in-another-namespace-is-ignored", me: first, members: []member{first},
+			cluster: k8gbWith(inNamespace("default", userGslb("shop", hostname, active(object{hostname: unhealthy})))),
+			want:    status{role: "leader", reason: leads + noGslb},
+		},
+		{
+			name: "no-gslb-with-k8gb", me: second, members: []member{first, second},
+			cluster: k8gbWith(),
+			want:    status{role: "standby", reason: firstUnreadable + noGslb, peers: []peer{{first, unreadable}}},
+		},
+
+		// Without k8gb there is no such kind. The member has its role all the same.
+		{
+			name: "no-gslb-without-k8gb", me: first, members: []member{first},
+			spec: object{"gslb": object{"manage": false}},
+			want: status{role: "leader", reason: leads + noGslb},
+		},
+		// The CRD is new, and the API server doesn't serve the kind yet.
+		{
+			name: "no-gslb-while-the-crd-is-not-established", me: first, members: []member{first},
+			cluster: []object{gslbCRD(false)},
+			want:    status{role: "leader", reason: leads + noGslb},
 		},
 
 		// --- A peer with a higher priority that can't be read -----------------
@@ -159,7 +228,7 @@ func electionCases() []testCase {
 		{
 			name: "unreadable-higher-peer-yields-to-the-active-geo", me: second, members: []member{first, second},
 			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
-			context: fetchedGslbs(serving()),
+			cluster: userGslbs(serving()),
 			want:    status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
 		},
 
@@ -169,21 +238,21 @@ func electionCases() []testCase {
 			name: "unreadable-higher-peer-holds-with-round-robin", me: second, members: []member{first, second},
 			spec:    object{"gslb": object{"strategy": "roundRobin"}},
 			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
-			context: fetchedGslbs(serving()),
+			cluster: userGslbs(serving()),
 			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
 		{
 			name: "unreadable-higher-peer-holds-with-geoip", me: second, members: []member{first, second},
 			spec:    object{"gslb": object{"strategy": "geoip"}},
 			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
-			context: fetchedGslbs(serving()),
+			cluster: userGslbs(serving()),
 			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
 
 		// Where k8gb sends the traffic elsewhere, both reasons are given.
 		{
 			name: "unreadable-higher-peer-holds-the-passive-geo", me: second, members: []member{first, second},
-			context: fetchedGslbs(passive(object{hostname: healthy})),
+			cluster: userGslbs(passive(object{hostname: healthy})),
 			want: status{
 				role: "standby", reason: "GSLB not eligible (healthy=True, active=False); " + firstUnreadable,
 				inactive: true, peers: []peer{{first, unreadable}},

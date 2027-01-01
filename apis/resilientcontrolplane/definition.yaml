@@ -60,8 +60,8 @@ spec:
 
                 Who leads: the member with the lowest priority number that can.
                 A member can lead when no other member is in its way and, if
-                this package has created a Gslb, k8gb reports its geo healthy
-                and sends traffic to it. A member whose heartbeat is older than
+                there is a Gslb for it (see gslb.manage), k8gb reports its geo
+                healthy and sends traffic to it. A member whose heartbeat is older than
                 heartbeat.freshnessTTLSeconds counts as dead and is never in the
                 way. Of the others, one with a lower number is in the way while
                 it is alive, and also when its heartbeat can't be read. With a
@@ -232,9 +232,10 @@ spec:
                   type: object
                   description: >-
                     Global load balancing of a hostname between the geos with
-                    k8gb. If this package has created a Gslb, what k8gb says
-                    about this geo decides with the heartbeats who leads.
-                    Without one, priority and heartbeats alone decide.
+                    k8gb. If there is a Gslb for it, this package's or your own,
+                    what k8gb says about this geo decides with the heartbeats
+                    who leads. Without one, priority and heartbeats alone
+                    decide.
                   required:
                     - hostname
                   properties:
@@ -243,10 +244,11 @@ spec:
                       description: >-
                         DNS name that k8gb balances between the geos, for
                         example app.cloud.example.com. The Gslb that this
-                        package creates is for this name, and this member leads
-                        only while k8gb's DNS answers for it include this geo.
-                        It has to be in one of the loadBalancedZones of k8gb, or
-                        k8gb refuses it.
+                        package creates is for this name, and with manage false
+                        only a Gslb for this name is read. If there is one, this
+                        member leads only while k8gb's DNS answers for the name
+                        include this geo. It has to be in one of the
+                        loadBalancedZones of k8gb, or k8gb refuses it.
                     strategy:
                       type: string
                       description: >-
@@ -284,12 +286,26 @@ spec:
                       description: >-
                         Whether this package creates the Gslb for the hostname,
                         in the namespace of this object. It does so once the
-                        k8gb that it has installed is ready. So with
-                        k8gb.install never no Gslb is created either. Crossplane
-                        needs the right to manage gslbs.k8gb.absa.oss. With
-                        false, the health of a Gslb of your own isn't read: the
-                        member counts as healthy and serving whatever k8gb says,
-                        and priority and heartbeats alone decide who leads.
+                        k8gb that it has installed is ready. So no Gslb is
+                        created with k8gb.install never, nor where auto has
+                        found a k8gb of someone else.
+
+                        With false, a Gslb of your own counts in the same way:
+                        one of the API group k8gb.absa.oss for gslb.hostname, in
+                        the namespace of this object. While k8gb reports it
+                        unhealthy, or reports nothing yet, or sends the traffic
+                        elsewhere, this member doesn't lead. One that names its
+                        ingress in resourceRef counts once k8gb has reported on
+                        the hostname. Of several for the hostname the first by
+                        name counts. If there is none, priority and heartbeats
+                        alone decide, and status.reason says that none was
+                        found.
+
+                        In both cases Crossplane needs rights for
+                        gslbs.k8gb.absa.oss that it doesn't have by default: with
+                        true to manage them, with false to get, list and watch
+                        them as soon as k8gb is on the control plane. Without
+                        them this object is no longer reconciled.
                       default: true
                     ingressClassName:
                       type: string
@@ -328,15 +344,19 @@ spec:
                     install:
                       type: string
                       description: >-
-                        Whether this package installs k8gb. auto and always both
-                        do. auto doesn't notice a k8gb that is already on the
-                        control plane, and installs its own beside it. never
-                        installs nothing. It is the value for a control plane
-                        that already has a k8gb. This package then creates no
-                        Gslb, and priority and heartbeats alone decide who
-                        leads. Changing it to never later uninstalls the k8gb
-                        that this package has installed, together with the CRD
-                        of the Gslbs.
+                        Whether this package installs k8gb. auto does if there
+                        is none on the control plane yet, which it tells by the
+                        CRD gslbs.k8gb.absa.oss. What it has installed it keeps.
+                        always installs it without looking, even beside another
+                        k8gb. never installs nothing.
+
+                        On a k8gb that this package hasn't installed it creates
+                        no Gslb. For k8gb to have a say in who leads there,
+                        create one yourself and set gslb.manage to false.
+
+                        Changing it to never later uninstalls the k8gb that this
+                        package has installed, together with the CRD of the
+                        Gslbs.
                       enum:
                         - never
                         - auto
@@ -660,22 +680,21 @@ spec:
                 gslb:
                   type: object
                   description: >-
-                    What k8gb says about this geo in the Gslb that this package
-                    has created. Without one, both values are true.
+                    What k8gb says about this geo in the Gslb that counts, see
+                    spec.gslb.manage. Without one, both values are true.
                   properties:
                     healthy:
                       type: boolean
                       description: >-
                         Whether k8gb reports every hostname of the Gslb as
                         healthy in this geo. false also while k8gb hasn't
-                        reported anything yet, true if there is no Gslb of this
-                        package.
+                        reported anything yet, true if no Gslb counts.
                     isActiveForGeo:
                       type: boolean
                       description: >-
                         Whether k8gb's DNS answers for the hostname include an
-                        address of this geo, so that it gets traffic. true if
-                        there is no Gslb of this package.
+                        address of this geo, so that it gets traffic. true if no
+                        Gslb counts.
                 peers:
                   type: array
                   description: >-

@@ -102,19 +102,26 @@ type installCase struct {
 	releases []object
 	more     []object
 	observed []object
-	context  map[string]object
+	reason   any // status.reason, if the case is about it
+	cluster  []object
+	refs     []object // what the composite resource lists as composed
 }
 
 func (c installCase) testCase() testCase {
 	xr := composite(c.me, append(c.peers[:len(c.peers):len(c.peers)], c.me), object{
 		"gslb": object{"manage": c.manage}, "k8gb": c.k8gb,
 	})
+	if c.refs != nil {
+		xr["spec"].(object)["crossplane"] = object{"resourceRefs": resourceRefs(c.refs)}
+	}
 	resources := append([]object{ownHeartbeat(c.me, "leader")}, peerHeartbeats(c.peers...)...)
 	resources = append(resources, c.releases...)
 	resources = append(resources, c.more...)
-	return testCase{
-		name: c.name, xr: xr, want: nothingBut(xr, resources...), observed: c.observed, context: c.context,
+	want := nothingBut(xr, resources...)
+	if c.reason != nil {
+		want = alsoStatus(want, status{role: "leader", reason: c.reason})
 	}
+	return testCase{name: c.name, xr: xr, want: want, observed: c.observed, cluster: c.cluster}
 }
 
 // k8gbCases are about the two Helm releases of the k8gb install. A release that
@@ -162,7 +169,7 @@ func k8gbCases() []testCase {
 				"dnsProvider":                 "aws",
 				"extdnsCredentialsSecretName": "route53",
 			},
-			context: fetchedGslbs(serving()),
+			cluster: userGslbs(serving()),
 			releases: []object{
 				nginxRelease(loadBalancer, "helm-eu"),
 				k8gbValues{
@@ -240,20 +247,63 @@ func k8gbCases() []testCase {
 			},
 		},
 
-		// auto leaves a k8gb alone that it didn't install. What it did install
-		// stays: one of its objects is enough to know, since another one can be
-		// missing from what is observed for a moment.
+		// auto installs where there is no k8gb, which the missing CRD of the Gslbs
+		// shows.
+		{
+			name:     "k8gb-auto-without-a-k8gb",
+			me:       me,
+			k8gb:     object{"install": "auto"},
+			releases: both,
+		},
+
+		// auto leaves a k8gb alone that it didn't install, whether or not there is a
+		// Gslb. Nor does it make a Gslb there.
 		{
 			name:    "k8gb-auto-with-a-k8gb-of-someone-else",
 			me:      me,
 			k8gb:    object{"install": "auto"},
-			context: fetchedGslbs(serving()),
+			cluster: k8gbWith(),
+		},
+		{
+			name:    "k8gb-auto-with-a-k8gb-and-a-gslb-of-someone-else",
+			me:      me,
+			k8gb:    object{"install": "auto"},
+			cluster: userGslbs(serving()),
+		},
+		{
+			name:    "k8gb-auto-with-a-k8gb-of-someone-else-and-a-gslb-to-manage",
+			me:      me,
+			k8gb:    object{"install": "auto"},
+			manage:  true,
+			cluster: k8gbWith(),
+			reason:  leads + "; no Gslb is created, because this package didn't install the k8gb that is there",
+		},
+		// It may still be coming up.
+		{
+			name:    "k8gb-auto-with-a-k8gb-of-someone-else-that-is-new",
+			me:      me,
+			k8gb:    object{"install": "auto"},
+			cluster: []object{gslbCRD(false)},
+		},
+
+		// What auto did install stays, although it has brought the CRD too: one of
+		// its objects is enough to know, since another one can be missing from what
+		// is observed for a moment.
+		{
+			name:     "k8gb-stays-with-everything-observed",
+			me:       me,
+			k8gb:     object{"install": "auto"},
+			manage:   true,
+			cluster:  k8gbWith(),
+			observed: []object{observedRelease(operatorName, true), observedRelease(ingressName, true), observedOwnGslb(serving())},
+			releases: both,
+			more:     []object{gslb{strategy: object{"type": "failover", "primaryGeoTag": "us"}}.composed()},
 		},
 		{
 			name:     "k8gb-stays-with-only-the-operator-observed",
 			me:       me,
 			k8gb:     object{"install": "auto"},
-			context:  fetchedGslbs(serving()),
+			cluster:  userGslbs(serving()),
 			observed: []object{observedRelease(operatorName, false)},
 			releases: both,
 		},
@@ -261,7 +311,7 @@ func k8gbCases() []testCase {
 			name:     "k8gb-stays-with-only-the-ingress-observed",
 			me:       me,
 			k8gb:     object{"install": "auto"},
-			context:  fetchedGslbs(serving()),
+			cluster:  userGslbs(serving()),
 			observed: []object{observedRelease(ingressName, true)},
 			releases: both,
 		},
@@ -271,9 +321,19 @@ func k8gbCases() []testCase {
 			me:       me,
 			k8gb:     object{"install": "auto"},
 			manage:   true,
+			cluster:  k8gbWith(),
 			observed: []object{observedOwnGslb(serving())},
 			releases: both,
 			more:     []object{gslb{strategy: object{"type": "failover", "primaryGeoTag": "us"}}.composed()},
+		},
+		// Nothing is observed, and the composite resource still lists a release.
+		{
+			name:     "k8gb-stays-with-nothing-observed",
+			me:       me,
+			k8gb:     object{"install": "auto"},
+			cluster:  userGslbs(serving()),
+			refs:     []object{observedRelease(operatorName, true)},
+			releases: both,
 		},
 	}
 

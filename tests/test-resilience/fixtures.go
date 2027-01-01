@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"maps"
+	"slices"
 
 	"k8s.io/utils/ptr"
 
@@ -60,8 +61,11 @@ type testCase struct {
 	// composite resource in extraResources, which replaces xr as its input.
 	prior    object
 	observed []object
-	// context is what the pipeline's first step has put there: see fetchedGslbs.
-	context map[string]object
+	// cluster is what else there is on the control plane, where the function can
+	// ask for it: see k8gbWith. To ask for a kind that isn't there is an error on
+	// a control plane, and not in a render. The unit tests of the function look
+	// at that.
+	cluster []object
 }
 
 func (c testCase) build() metav1alpha1.CompositionTest {
@@ -73,19 +77,20 @@ func (c testCase) build() metav1alpha1.CompositionTest {
 		Xr:              &c.xr,
 		AssertResources: &c.want,
 	}
+	extra := slices.Clone(c.cluster)
 	if c.prior != nil {
 		// The copy has to list the observed resources, or they aren't observed.
 		before := maps.Clone(c.xr)
 		before["status"] = c.prior
 		before["spec"] = maps.Clone(c.xr["spec"].(object))
 		before["spec"].(object)["crossplane"] = object{"resourceRefs": resourceRefs(c.observed)}
-		spec.ExtraResources = &[]object{before}
+		extra = append(extra, before)
+	}
+	if len(extra) > 0 {
+		spec.ExtraResources = &extra
 	}
 	if len(c.observed) > 0 {
 		spec.ObservedResources = &c.observed
-	}
-	if c.context != nil {
-		spec.Context = &c.context
 	}
 	return metav1alpha1.CompositionTest{
 		APIVersion: ptr.To(metav1alpha1.CompositionTestAPIVersionmetaDevUpboundIoV1Alpha1),
@@ -295,22 +300,48 @@ func passive(health object) object {
 // serving is k8gb's verdict on a geo that is healthy and active.
 func serving() object { return active(object{hostname: healthy}) }
 
-// fetchedGslbs is the context with Gslbs of these statuses, in the shape in
-// which function-extra-resources, the pipeline's first step, puts there what it
-// has fetched.
-func fetchedGslbs(statuses ...object) map[string]object {
-	gslbs := make([]object, len(statuses))
-	for i, status := range statuses {
-		gslbs[i] = object{
-			"apiVersion": gslbAPIVersion,
-			"kind":       gslbKind,
-			"metadata":   object{"name": fmt.Sprintf("gslb-%d", i), "namespace": namespace},
-			"status":     status,
-		}
+// gslbCRD is the CRD of the Gslbs, which comes with every k8gb.
+func gslbCRD(established bool) object {
+	status := "False"
+	if established {
+		status = "True"
 	}
-	return contextWithGslbs(gslbs...)
+	return object{
+		"apiVersion": "apiextensions.k8s.io/v1",
+		"kind":       "CustomResourceDefinition",
+		"metadata":   object{"name": "gslbs.k8gb.absa.oss"},
+		"spec": object{
+			"group":    "k8gb.absa.oss",
+			"names":    object{"kind": gslbKind, "plural": "gslbs"},
+			"scope":    "Namespaced",
+			"versions": []object{{"name": "v1beta1", "served": true, "storage": true}},
+		},
+		"status": object{"conditions": []object{{"type": "Established", "status": status}}},
+	}
 }
 
-func contextWithGslbs(gslbs ...object) map[string]object {
-	return map[string]object{"apiextensions.crossplane.io/extra-resources": {"gslbs": gslbs}}
+// k8gbWith is a k8gb on the control plane, and the Gslbs.
+func k8gbWith(gslbs ...object) []object { return append([]object{gslbCRD(true)}, gslbs...) }
+
+// userGslb is a Gslb for host that the composition didn't make, with k8gb's
+// verdict.
+func userGslb(name, host string, status object) object {
+	return object{
+		"apiVersion": gslbAPIVersion,
+		"kind":       gslbKind,
+		"metadata":   object{"name": name, "namespace": namespace},
+		"spec": object{
+			"ingress":  object{"ingressClassName": "traefik", "rules": []object{{"host": host}}},
+			"strategy": object{"type": "failover", "primaryGeoTag": "us"},
+		},
+		"status": status,
+	}
+}
+
+// userGslbs are k8gb and a Gslb for the hostname of every composite resource.
+func userGslbs(status object) []object { return k8gbWith(userGslb("shop", hostname, status)) }
+
+func inNamespace(namespace string, o object) object {
+	o["metadata"].(object)["namespace"] = namespace
+	return o
 }

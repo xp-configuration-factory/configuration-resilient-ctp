@@ -304,6 +304,10 @@ func peersIn(state peerState, members ...member) []peer {
 	return out
 }
 
+// noGslb ends the reason of a member that should follow a Gslb that the
+// composition doesn't make, and finds none.
+const noGslb = "; no Gslb for " + hostname + " found in namespace " + namespace
+
 // leads is the reason of every leader.
 const leads = "GSLB healthy+active and no higher-priority peer blocking"
 

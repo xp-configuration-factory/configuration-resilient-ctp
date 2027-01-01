@@ -67,6 +67,9 @@ func decide(p *parameters, signal gslbSignal, peers []peer, prior priorStatus, n
 		d.role = roleLeader
 		reasons = append(reasons, "GSLB healthy+active and no higher-priority peer blocking")
 	}
+	if signal.missing != "" {
+		reasons = append(reasons, signal.missing)
+	}
 	d.reason = strings.Join(reasons, "; ")
 
 	if prior.role != "" && prior.role != d.role {

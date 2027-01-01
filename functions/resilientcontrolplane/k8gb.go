@@ -41,19 +41,18 @@ func (k8gbInstall) Build(in *input) (built, error) {
 }
 
 // installsK8gb leaves a k8gb alone with auto that someone else has installed,
-// which a Gslb gives away.
+// which the CRD of the Gslbs gives away.
 //
 // What this XR has installed has to stay, or provider-helm uninstalls k8gb, and
 // the CRD of the Gslbs goes with it. The XR then can't be reconciled any more, as
-// it has a Gslb itself. So its own Gslb is no sign of someone else's k8gb, and one
-// of the resources that come with the install is enough to keep all of it: any of
-// them can be missing from what is observed for a moment.
+// it has a Gslb itself. So the CRD says nothing once the XR has composed one of
+// the resources that come with the install, and one is enough to keep all of it.
 func installsK8gb(in *input) bool {
 	switch in.k8gb.install {
 	case installAlways:
 		return true
 	case installAuto:
-		return in.k8gbInstalled || !in.signal.found
+		return in.k8gbInstalled || !in.lookups.k8gb
 	default:
 		return false
 	}

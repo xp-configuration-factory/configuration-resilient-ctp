@@ -3,7 +3,16 @@
 # k8gb Gslb (and external-dns DNSEndpoint) resources that the ResilientControlPlane
 # composition creates directly. Scoped to exactly those APIs — not cluster-admin.
 #
-# This is the ONLY extra RBAC the Gslb-creation path needs; ideally it is folded
+# It is needed with either value of gslb.manage:
+#   true   the composition creates the Gslb: all the verbs below.
+#   false  the composition reads the Gslb that you made yourself, as soon as k8gb
+#          is on the control plane: get, list and watch on gslbs are enough.
+# Without it Crossplane can't reconcile the ResilientControlPlane. With false it
+# waits for the Gslbs until it times out, and the object says so in Synced. So
+# apply this before you set gslb.manage to false, and before you upgrade from a
+# version of the package that didn't read a Gslb of your own.
+#
+# This is the ONLY extra RBAC either path needs; ideally it is folded
 # into configuration-aws-ctp (or the Space blueprint) so operators/users never
 # apply it by hand. Ships here as an example for clusters not yet doing that.
 #

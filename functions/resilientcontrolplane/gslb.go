@@ -1,10 +1,11 @@
 package main
 
 import (
+	"fmt"
+	"slices"
+
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
-	fnv1 "github.com/crossplane/function-sdk-go/proto/v1"
-	"github.com/crossplane/function-sdk-go/request"
 	"github.com/crossplane/function-sdk-go/resource"
 )
 
@@ -22,40 +23,24 @@ type gslbSignal struct {
 	// active is true when k8gb's DNS answers for the hostname lead here: under
 	// failover in one geo only, otherwise in every healthy one.
 	active bool
+	// missing is why there is none, for people, if that is worth a word.
+	missing string
 }
 
-// fetchedGslbs are the Gslbs that the pipeline's first step has put into the
-// context.
-func fetchedGslbs(req *fnv1.RunFunctionRequest) []map[string]any {
-	v, ok := request.GetContextKey(req, "apiextensions.crossplane.io/extra-resources")
-	if !ok {
-		return nil
+// readGslbs takes the signal from the XR's own Gslb or, without one, from the
+// first of the others that is for the hostname. Without any both answers are
+// yes, so that the heartbeats and the priorities decide alone.
+//
+// The own one counts also right after the hostname has changed, while it is
+// still for the old one: it has no records for the new one, so the geo isn't
+// active until k8gb has reported on it.
+func readGslbs(own map[string]any, others []map[string]any, hostname string) gslbSignal {
+	g := own
+	if i := slices.IndexFunc(others, func(o map[string]any) bool { return isForHostname(o, hostname) }); g == nil && i >= 0 {
+		g = others[i]
 	}
-	fetched, _ := v.AsInterface().(map[string]any)
-	list, _ := fetched["gslbs"].([]any)
-	var gslbs []map[string]any
-	for _, g := range list {
-		if m, ok := g.(map[string]any); ok {
-			gslbs = append(gslbs, m)
-		}
-	}
-	return gslbs
-}
-
-// readGslbs takes the signal from the first Gslb that has DNS records for the
-// hostname, or from the first of all. Without any Gslb both answers are yes, so
-// that the heartbeats and the priorities decide alone.
-func readGslbs(gslbs []map[string]any, hostname string) gslbSignal {
-	if len(gslbs) == 0 {
+	if g == nil {
 		return gslbSignal{healthy: true, active: true}
-	}
-	g := gslbs[0]
-	for _, candidate := range gslbs {
-		// A hostname has dots, so this is no field path.
-		if _, ok, _ := unstructured.NestedFieldNoCopy(candidate, "status", "healthyRecords", hostname); ok {
-			g = candidate
-			break
-		}
 	}
 
 	// As long as k8gb has reported nothing, the geo isn't healthy.
@@ -78,12 +63,44 @@ func readGslbs(gslbs []map[string]any, hostname string) gslbSignal {
 	return gslbSignal{found: true, healthy: healthy, active: active}
 }
 
+// isForHostname says whether the Gslb balances the hostname. One that refers to
+// an ingress of its own doesn't have it in its spec, only in what k8gb reports.
+func isForHostname(gslb map[string]any, hostname string) bool {
+	rules, _, _ := unstructured.NestedSlice(gslb, "spec", "ingress", "rules")
+	for _, r := range rules {
+		if m, _ := r.(map[string]any); m["host"] == hostname {
+			return true
+		}
+	}
+	for _, field := range []string{"serviceHealth", "healthyRecords"} {
+		// A hostname has dots, so this is no field path.
+		if _, ok, _ := unstructured.NestedFieldNoCopy(gslb, "status", field, hostname); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// whyNoGslb tells a user who may expect a Gslb to decide why none does. It is
+// empty where that is how it should be, or where the Gslb is still to come.
+func whyNoGslb(in *input) string {
+	switch {
+	case !in.gslb.manage:
+		return fmt.Sprintf("no Gslb for %s found in namespace %s", in.gslb.hostname, in.namespace)
+	case in.lookups.k8gb && !installsK8gb(in):
+		return "no Gslb is created, because this package didn't install the k8gb that is there"
+	default:
+		return ""
+	}
+}
+
 // gslb is the Gslb for the hostname, and a demo app behind it if the XR asks for
 // one. Crossplane needs the right to manage Gslbs: examples/rbac-k8gb.yaml.
 //
-// It waits until the cluster knows the kind, which comes with k8gb: the API
-// server refuses it before. Once there is a Gslb it stays, whatever becomes of
-// k8gb's release.
+// It waits until the cluster knows the kind, which comes with the k8gb of this
+// XR: the API server refuses it before. Once there is a Gslb it stays, whatever
+// becomes of k8gb's release. On a k8gb of someone else there is none, so that the
+// XR's Gslb is always a sign of a k8gb of its own (see installsK8gb).
 type gslb struct{ noValidate }
 
 func (gslb) Build(in *input) (built, error) {
@@ -108,8 +125,8 @@ func gslbFor(in *input, backend string) map[string]any {
 		strategy["primaryGeoTag"] = primaryGeoTag(in.parameters)
 	}
 	return map[string]any{
-		"apiVersion": "k8gb.absa.oss/v1beta1",
-		"kind":       "Gslb",
+		"apiVersion": gslbAPIVersion,
+		"kind":       gslbKind,
 		"spec": map[string]any{
 			"ingress": map[string]any{
 				"ingressClassName": in.gslb.ingressClassName,
