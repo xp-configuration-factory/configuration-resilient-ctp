@@ -72,6 +72,25 @@ tests = [
               observed=[observed_heartbeat(FIRST, LONG_AGO, "leader")],
               peers=[peer(FIRST, "dead")], handoff=NEW_TIME),
 
+    # It keeps the leadership while the peer is dead. Its own last heartbeat is
+    # recent, so it has led without a break and needs no second hysteresis.
+    _election("interim-leader-stays-leader", SECOND, [FIRST, SECOND], "leader",
+              LEADS,
+              prior={"role": "leader", "selfHeartbeatEpoch": FAR_FUTURE,
+                     "promotionCandidateSince": "", "lastHandoffTime": HANDOFF},
+              observed=[observed_heartbeat(FIRST, LONG_AGO, "leader")],
+              peers=[peer(FIRST, "dead")], handoff=HANDOFF),
+
+    # With an old heartbeat it was gone for a while. Another member may have
+    # taken over in the meantime, so it goes through the hysteresis again.
+    _election("returning-interim-leader-starts-hysteresis", SECOND,
+              [FIRST, SECOND], "standby", STARTS_HYSTERESIS,
+              prior={"role": "leader", "selfHeartbeatEpoch": LONG_AGO,
+                     "promotionCandidateSince": "", "lastHandoffTime": HANDOFF},
+              observed=[observed_heartbeat(FIRST, LONG_AGO, "leader")],
+              candidate_since=NEW_EPOCH_STRING, peers=[peer(FIRST, "dead")],
+              handoff=NEW_TIME),
+
     # --- k8gb's verdict on this geo ------------------------------------------
 
     _election("own-gslb-unhealthy", FIRST, [FIRST], "standby",

@@ -110,3 +110,8 @@ for _member in (AWS, AZURE):
                   LONG_AGO, "leader", epoch=LONG_AGO,
                   heartbeat={"writeThrottleSeconds": 999999999}),
     ]
+
+# What is no time counts as no heartbeat: a new one is written.
+for _text in ("inf", "nan"):
+    tests.append(_throttle(f"heartbeat-with-{_text}-for-a-time-is-written", AWS,
+                           _text, "leader"))
