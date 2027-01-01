@@ -41,7 +41,7 @@ func (k8gbInstall) Build(in *input) (built, error) {
 }
 
 // installsK8gb leaves a k8gb alone with auto that someone else has installed,
-// which the CRD of the Gslbs gives away.
+// which a CRD of the Gslbs gives away, of either group.
 //
 // What this XR has installed has to stay, or provider-helm uninstalls k8gb, and
 // the CRD of the Gslbs goes with it. The XR then can't be reconciled any more, as

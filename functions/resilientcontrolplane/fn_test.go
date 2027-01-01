@@ -118,7 +118,9 @@ func runCounting(t *testing.T, cloud tagReader, req *fnv1.RunFunctionRequest, cl
 // doesn't serve is an error, and nil means that there is no such object.
 func fetch(t *testing.T, s *fnv1.ResourceSelector, cluster []obj) *fnv1.Resources {
 	t.Helper()
-	if s.GetKind() != "CustomResourceDefinition" && !slices.ContainsFunc(cluster, func(o obj) bool { return servesGslbs(o) }) {
+	group, _, _ := strings.Cut(s.GetApiVersion(), "/")
+	isServed := func(o obj) bool { return o["metadata"].(obj)["name"] == "gslbs."+group && servesGslbs(o) }
+	if s.GetKind() != "CustomResourceDefinition" && !slices.ContainsFunc(cluster, isServed) {
 		t.Fatalf("no matches for kind %q in version %q", s.GetKind(), s.GetApiVersion())
 	}
 	var found []*fnv1.Resource
@@ -141,11 +143,20 @@ func fatal(rsp *fnv1.RunFunctionResponse) []string {
 	return slices.DeleteFunc(messages(rsp), func(m string) bool { return !strings.HasPrefix(m, "FATAL: ") })
 }
 
-// crd is the CRD of the Gslbs, which every k8gb brings.
-func crd(established string, served bool) obj {
+// The API groups of the Gslbs. k8gb has the second one since v0.19.0, and brings
+// the first one too unless it is told not to.
+const (
+	absaOSS = "k8gb.absa.oss"
+	k8gbIO  = "k8gb.io"
+)
+
+// crd is the CRD of the Gslbs of the group k8gb.absa.oss.
+func crd(established string, served bool) obj { return crdOf(absaOSS, established, served) }
+
+func crdOf(group, established string, served bool) obj {
 	return obj{
 		"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
-		"metadata": obj{"name": "gslbs.k8gb.absa.oss"},
+		"metadata": obj{"name": "gslbs." + group},
 		"spec":     obj{"versions": []any{obj{"name": "v1alpha1", "served": true}, obj{"name": "v1beta1", "served": served}}},
 		"status":   obj{"conditions": []any{obj{"type": "NamesAccepted", "status": "True"}, obj{"type": "Established", "status": established}}},
 	}
@@ -163,6 +174,18 @@ func userGslb(namespace, name, host, health string) obj {
 			"loadBalancer":   obj{"exposedIps": []any{"192.0.2.1"}},
 		},
 	}
+}
+
+// inK8gbIO is the Gslb in the group k8gb.io.
+func inK8gbIO(gslb obj) obj {
+	gslb["apiVersion"] = "k8gb.io/v1beta1"
+	return gslb
+}
+
+// labelled is the Gslb with a label of k8gb's migration to the group k8gb.io.
+func labelled(key, value string, gslb obj) obj {
+	gslb["metadata"].(obj)["labels"] = obj{key: value}
+	return gslb
 }
 
 func names(rsp *fnv1.RunFunctionResponse) []string {
@@ -211,18 +234,19 @@ func TestGates(t *testing.T) {
 		cluster  []obj
 		want     [][]string
 	}{
-		"AutoAtFirst":             {install: "auto", want: [][]string{releaseNames}},
-		"AutoNotReady":            {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, want: [][]string{releaseNames}},
-		"AutoReady":               {install: "auto", observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames, gslbNames}},
-		"AutoOnlyNginxReady":      {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, want: [][]string{releaseNames}},
-		"AutoReadyUnmanaged":      {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames}},
-		"AutoUnmanaged":           {install: "auto", unmanage: true, want: [][]string{releaseNames}},
-		"AutoSomeoneElses":        {install: "auto", cluster: k8gbThere, want: nil},
-		"AutoSomeoneElsesIsNew":   {install: "auto", cluster: []obj{crd("False", true)}, want: nil},
-		"AutoOnlyOperatorStaysOn": {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, cluster: k8gbThere, want: [][]string{releaseNames}},
-		"AutoOnlyNginxStaysOn":    {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
-		"AutoOnlyGslbStaysOn":     {install: "auto", observed: obj{"gslb-app": own}, cluster: k8gbThere, want: [][]string{releaseNames, gslbNames}},
-		"AutoUnmanagedStaysOn":    {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoAtFirst":              {install: "auto", want: [][]string{releaseNames}},
+		"AutoNotReady":             {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, want: [][]string{releaseNames}},
+		"AutoReady":                {install: "auto", observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames, gslbNames}},
+		"AutoOnlyNginxReady":       {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, want: [][]string{releaseNames}},
+		"AutoReadyUnmanaged":       {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, want: [][]string{releaseNames}},
+		"AutoUnmanaged":            {install: "auto", unmanage: true, want: [][]string{releaseNames}},
+		"AutoSomeoneElses":         {install: "auto", cluster: k8gbThere, want: nil},
+		"AutoSomeoneElsesIsNew":    {install: "auto", cluster: []obj{crd("False", true)}, want: nil},
+		"AutoSomeoneElsesInK8gbIO": {install: "auto", cluster: []obj{crdOf(k8gbIO, "True", true)}, want: nil},
+		"AutoOnlyOperatorStaysOn":  {install: "auto", observed: obj{"k8gb-operator": releaseOf("False")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoOnlyNginxStaysOn":     {install: "auto", observed: obj{"k8gb-nginx-ingress": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
+		"AutoOnlyGslbStaysOn":      {install: "auto", observed: obj{"gslb-app": own}, cluster: k8gbThere, want: [][]string{releaseNames, gslbNames}},
+		"AutoUnmanagedStaysOn":     {install: "auto", unmanage: true, observed: obj{"k8gb-operator": releaseOf("True")}, cluster: k8gbThere, want: [][]string{releaseNames}},
 		// Nothing is observed for a moment, but the XR lists what it has composed.
 		"AutoListedOperatorStaysOn": {install: "auto", listed: []string{"heartbeat-self", "k8gb-operator"}, cluster: k8gbThere, want: [][]string{releaseNames}},
 		"AutoListedNginxStaysOn":    {install: "auto", listed: []string{"k8gb-nginx-ingress"}, cluster: k8gbThere, want: [][]string{releaseNames}},
@@ -275,18 +299,34 @@ func TestGates(t *testing.T) {
 // six, and fails the pipeline when it is asked for a kind that isn't there, as
 // fetch does.
 func TestLookups(t *testing.T) {
-	theCRD := &fnv1.ResourceSelector{
-		ApiVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition",
-		Match: &fnv1.ResourceSelector_MatchName{MatchName: "gslbs.k8gb.absa.oss"},
+	crdNamed := func(name string) *fnv1.ResourceSelector {
+		return &fnv1.ResourceSelector{
+			ApiVersion: "apiextensions.k8s.io/v1", Kind: "CustomResourceDefinition",
+			Match: &fnv1.ResourceSelector_MatchName{MatchName: name},
+		}
 	}
 	// The set of labels is empty but there: without any, Crossplane 2.0 refuses
 	// the selector.
-	theGslbs := &fnv1.ResourceSelector{
-		ApiVersion: "k8gb.absa.oss/v1beta1", Kind: "Gslb", Namespace: ptr.To("team-a"),
-		Match: &fnv1.ResourceSelector_MatchLabels{MatchLabels: &fnv1.MatchLabels{}},
+	gslbsOf := func(apiVersion string) *fnv1.ResourceSelector {
+		return &fnv1.ResourceSelector{
+			ApiVersion: apiVersion, Kind: "Gslb", Namespace: ptr.To("team-a"),
+			Match: &fnv1.ResourceSelector_MatchLabels{MatchLabels: &fnv1.MatchLabels{}},
+		}
 	}
-	onlyCRD := map[string]*fnv1.ResourceSelector{"gslb-crd": theCRD}
-	both := map[string]*fnv1.ResourceSelector{"gslb-crd": theCRD, "gslbs": theGslbs}
+	// wanted are the CRDs, and what else there is.
+	wanted := func(names ...string) map[string]*fnv1.ResourceSelector {
+		all := map[string]*fnv1.ResourceSelector{
+			"gslb-crd": crdNamed("gslbs.k8gb.absa.oss"), "gslb-crd-k8gb-io": crdNamed("gslbs.k8gb.io"),
+		}
+		for _, n := range names {
+			all[n] = map[string]*fnv1.ResourceSelector{
+				"gslbs": gslbsOf("k8gb.absa.oss/v1beta1"), "gslbs-k8gb-io": gslbsOf("k8gb.io/v1beta1"),
+			}[n]
+		}
+		return all
+	}
+	there, thereIO := crd("True", true), crdOf(k8gbIO, "True", true)
+	shop := func() obj { return userGslb("team-a", "shop", "app.example.com", "Healthy") }
 	operator := obj{"k8gb-operator": obj{"apiVersion": "helm.m.crossplane.io/v1beta1", "kind": "Release"}}
 
 	cases := map[string]struct {
@@ -297,16 +337,33 @@ func TestLookups(t *testing.T) {
 		want     map[string]*fnv1.ResourceSelector
 		calls    int
 	}{
-		"UnmanagedWithoutK8gb":       {install: "never", unmanage: true, want: onlyCRD, calls: 2},
-		"UnmanagedWithK8gb":          {install: "never", unmanage: true, cluster: []obj{crd("True", true)}, want: both, calls: 3},
-		"UnmanagedWithK8gbOfItsOwn":  {install: "auto", unmanage: true, observed: operator, cluster: []obj{crd("True", true)}, want: both, calls: 3},
-		"UnmanagedNotYetEstablished": {install: "never", unmanage: true, cluster: []obj{crd("False", true)}, want: onlyCRD, calls: 2},
-		"UnmanagedVersionNotServed":  {install: "never", unmanage: true, cluster: []obj{crd("True", false)}, want: onlyCRD, calls: 2},
-		"AutoWithoutK8gb":            {install: "auto", want: onlyCRD, calls: 2},
-		"AutoWithK8gb":               {install: "auto", cluster: []obj{crd("True", true)}, want: onlyCRD, calls: 2},
-		"AutoWithK8gbOfItsOwn":       {install: "auto", observed: operator, cluster: []obj{crd("True", true)}, calls: 1},
-		"Never":                      {install: "never", cluster: []obj{crd("True", true)}, calls: 1},
-		"Always":                     {install: "always", cluster: []obj{crd("True", true)}, calls: 1},
+		"UnmanagedWithoutK8gb":       {install: "never", unmanage: true, want: wanted(), calls: 2},
+		"UnmanagedWithK8gb":          {install: "never", unmanage: true, cluster: []obj{there}, want: wanted("gslbs"), calls: 3},
+		"UnmanagedWithK8gbOfItsOwn":  {install: "auto", unmanage: true, observed: operator, cluster: []obj{there}, want: wanted("gslbs"), calls: 3},
+		"UnmanagedNotYetEstablished": {install: "never", unmanage: true, cluster: []obj{crd("False", true)}, want: wanted(), calls: 2},
+		"UnmanagedVersionNotServed":  {install: "never", unmanage: true, cluster: []obj{crd("True", false)}, want: wanted(), calls: 2},
+		"UnmanagedOnlyK8gbIO":        {install: "never", unmanage: true, cluster: []obj{thereIO}, want: wanted("gslbs-k8gb-io"), calls: 3},
+		"UnmanagedK8gbIONotYetEstablished": {
+			install: "never", unmanage: true, cluster: []obj{there, crdOf(k8gbIO, "False", true)}, want: wanted("gslbs"), calls: 3,
+		},
+		"UnmanagedOnlyK8gbIOEstablished": {
+			install: "never", unmanage: true, cluster: []obj{crd("False", true), thereIO}, want: wanted("gslbs-k8gb-io"), calls: 3,
+		},
+		"UnmanagedBothGroups": {install: "never", unmanage: true, cluster: []obj{there, thereIO}, want: wanted("gslbs", "gslbs-k8gb-io"), calls: 4},
+		// Crossplane may have the right to read the first group only, as it was
+		// enough before the function knew the second one.
+		"UnmanagedBothGroupsAndOneFound": {
+			install: "never", unmanage: true, cluster: []obj{there, thereIO, shop()}, want: wanted("gslbs"), calls: 3,
+		},
+		"UnmanagedBothGroupsAndOneMigrated": {
+			install: "never", unmanage: true, cluster: []obj{there, thereIO, labelled("k8gb.io/migrated-to-k8gb-io", "true", shop())},
+			want: wanted("gslbs", "gslbs-k8gb-io"), calls: 4,
+		},
+		"AutoWithoutK8gb":      {install: "auto", want: wanted(), calls: 2},
+		"AutoWithK8gb":         {install: "auto", cluster: []obj{there, thereIO}, want: wanted(), calls: 2},
+		"AutoWithK8gbOfItsOwn": {install: "auto", observed: operator, cluster: []obj{there}, calls: 1},
+		"Never":                {install: "never", cluster: []obj{there, thereIO}, calls: 1},
+		"Always":               {install: "always", cluster: []obj{there, thereIO}, calls: 1},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -378,8 +435,9 @@ func TestAnswersFromTheStart(t *testing.T) {
 	rsp := call(t, noCloud{}, &fnv1.RunFunctionRequest{
 		Observed: &fnv1.State{Composite: xr(t, spec, nil)},
 		RequiredResources: map[string]*fnv1.Resources{
-			"gslb-crd": {Items: []*fnv1.Resource{mustResource(t, crd("True", true))}},
-			"gslbs":    {Items: []*fnv1.Resource{mustResource(t, userGslb("team-a", "shop", "app.example.com", "Unhealthy"))}},
+			"gslb-crd":         {Items: []*fnv1.Resource{mustResource(t, crd("True", true))}},
+			"gslb-crd-k8gb-io": {},
+			"gslbs":            {Items: []*fnv1.Resource{mustResource(t, userGslb("team-a", "shop", "app.example.com", "Unhealthy"))}},
 		},
 	})
 	if s := status(rsp); s["role"] != "standby" {
@@ -395,6 +453,9 @@ func TestGslbOfTheUser(t *testing.T) {
 		missing = reasonLeads + "; no Gslb for app.example.com found in namespace team-a"
 	)
 	gslbs := func(g ...obj) []obj { return append([]obj{crd("True", true)}, g...) }
+	inBoth := func(g ...obj) []obj { return append(gslbs(crdOf(k8gbIO, "True", true)), g...) }
+	shop := func(health string) obj { return userGslb("team-a", "shop", host, health) }
+	const requested, migrated = "k8gb.io/migration-requested", "k8gb.io/migrated-to-k8gb-io"
 	cases := map[string]struct {
 		manage  bool
 		install string
@@ -413,10 +474,35 @@ func TestGslbOfTheUser(t *testing.T) {
 			install: "never", cluster: gslbs(userGslb("team-a", "b", host, "Healthy"), userGslb("team-a", "a", host, "Unhealthy")), want: ill,
 		},
 
+		"InK8gbIO": {install: "never", cluster: []obj{crdOf(k8gbIO, "True", true), inK8gbIO(shop("Unhealthy"))}, want: ill},
+		"InK8gbIOTheFirstByName": {
+			install: "never", want: ill,
+			cluster: inBoth(inK8gbIO(userGslb("team-a", "b", host, "Healthy")), inK8gbIO(userGslb("team-a", "a", host, "Unhealthy"))),
+		},
+		"InK8gbIOBesideAnotherHostname": {
+			install: "never", cluster: inBoth(userGslb("team-a", "a", "other.example.com", "Healthy"), inK8gbIO(shop("Unhealthy"))), want: ill,
+		},
+		"InK8gbIOInAnotherNamespace": {install: "never", cluster: inBoth(inK8gbIO(userGslb("team-b", "shop", host, "Unhealthy"))), want: missing},
+		// k8gb keeps the status of both up to date.
+		"InBothTheOldGroupCounts": {install: "never", cluster: inBoth(shop("Unhealthy"), inK8gbIO(shop("Healthy"))), want: ill},
+		// It no longer does once one is labelled. Its successor has the same name.
+		"Migrated":      {install: "never", cluster: inBoth(labelled(migrated, "true", shop("Healthy")), inK8gbIO(shop("Unhealthy"))), want: ill},
+		"MigratedToOk":  {install: "never", cluster: inBoth(labelled(migrated, "true", shop("Unhealthy")), inK8gbIO(shop("Healthy"))), want: reasonLeads},
+		"BeingMigrated": {install: "never", cluster: inBoth(labelled(requested, "true", shop("Healthy")), inK8gbIO(shop("Unhealthy"))), want: ill},
+		"NotMigrated":   {install: "never", cluster: inBoth(labelled(requested, "false", shop("Unhealthy")), inK8gbIO(shop("Healthy"))), want: ill},
+		// What it says is from before, and nobody knows for how long.
+		"MigratedWithoutASuccessor": {install: "never", cluster: inBoth(labelled(migrated, "true", shop("Unhealthy"))), want: missing},
+		// A k8gb without the group k8gb.io doesn't know the labels.
+		"LabelledWithoutK8gbIO": {install: "never", cluster: gslbs(labelled(requested, "true", shop("Unhealthy"))), want: ill},
+
 		// Only what the XR creates itself counts when it is to manage the Gslb.
 		"Managed": {manage: true, install: "never", cluster: gslbs(userGslb("team-a", "shop", host, "Unhealthy")), want: reasonLeads},
 		"ManagedOnSomeoneElsesK8gb": {
 			manage: true, install: "auto", cluster: gslbs(),
+			want: reasonLeads + "; no Gslb is created, because this package didn't install the k8gb that is there",
+		},
+		"ManagedOnSomeoneElsesK8gbInK8gbIO": {
+			manage: true, install: "auto", cluster: []obj{crdOf(k8gbIO, "True", true)},
 			want: reasonLeads + "; no Gslb is created, because this package didn't install the k8gb that is there",
 		},
 		"ManagedBeforeK8gb": {manage: true, install: "auto", want: reasonLeads},

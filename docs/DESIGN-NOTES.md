@@ -107,8 +107,9 @@ by the package:
 
 - The providers for the heartbeats and `provider-helm` are package dependencies.
 - k8gb is installed by the composition (`k8gb.install: auto`) if there is none
-  yet, which the function tells by the CRD `gslbs.k8gb.absa.oss`. What it has
-  installed it keeps composing, as provider-helm would uninstall it otherwise.
+  yet, which the function tells by the CRDs `gslbs.k8gb.absa.oss` and
+  `gslbs.k8gb.io`. What it has installed it keeps composing, as provider-helm
+  would uninstall it otherwise.
 - The composition creates the k8gb `Gslb` (`gslb.manage: true`). It is composed
   **directly** as a Crossplane v2 resource — v2 lets a composition manage any
   Kubernetes resource, so no provider-kubernetes `Object` wrapper is needed.
@@ -124,12 +125,13 @@ one object:
    delegate to it. These live outside any cluster.
 2. **A one-time RBAC bootstrap**, with k8gb — provider-helm needs broad rights to
    install k8gb's cluster-scoped resources, and Crossplane needs rights on
-   `k8gb.absa.oss/gslbs`, also to read a `Gslb` of your own. A Kubernetes package
-   **cannot grant itself** these (the API server's privilege-escalation guard
-   forbids it). So this bootstrap is applied once per control plane by whoever
-   sets up the control planes, shipped as `examples/providerconfig-helm.yaml` and
-   `examples/rbac-k8gb.yaml`. The intent is to fold it into the control-plane
-   provisioning layer so operators never run it by hand either.
+   `k8gb.absa.oss/gslbs`, and to read a `Gslb` of your own on those and
+   `k8gb.io/gslbs`. A Kubernetes package **cannot grant itself** these (the API
+   server's privilege-escalation guard forbids it). So this bootstrap is applied
+   once per control plane by whoever sets up the control planes, shipped as
+   `examples/providerconfig-helm.yaml` and `examples/rbac-k8gb.yaml`. The intent
+   is to fold it into the control-plane provisioning layer so operators never
+   run it by hand either.
 
 The `Gslb` is a non-managed resource, so — like other non-MR side effects
 (§2) — it sits **outside** the managementPolicies toggle. That is correct: the

@@ -334,6 +334,30 @@ func electionCases() []testCase {
 			want:    status{role: "leader", reason: leads + noGslb},
 		},
 
+		// One of the group k8gb.io decides in the same way, with the CRD of the other
+		// group and without it.
+		{
+			name: "gslb-of-k8gb-io-counts", me: first, members: []member{first},
+			cluster: []object{gslbCRDOf(k8gbIO, true), inK8gbIO(userGslb("shop", hostname, active(object{hostname: unhealthy})))},
+			want:    status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+		{
+			name: "gslb-of-k8gb-io-makes-the-active-geo-lead", me: second, members: []member{first, second},
+			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			cluster: k8gbWithBothGroups(otherGslb("blog", unhealthy), inK8gbIO(userGslb("shop", hostname, serving()))),
+			want:    status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
+		},
+
+		// After a migration the old one still says what it said before. k8gb has
+		// given its successor the same name, and the ingress by reference.
+		{
+			name: "migrated-gslb-yields-to-its-successor", me: first, members: []member{first},
+			cluster: k8gbWithBothGroups(
+				migrated(userGslb("shop", hostname, serving())),
+				inK8gbIO(withoutHost(userGslb("shop", "", active(object{hostname: unhealthy}))))),
+			want: status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+
 		// --- A peer with a higher priority that can't be read -----------------
 
 		// Not to see it isn't to know that it is dead.

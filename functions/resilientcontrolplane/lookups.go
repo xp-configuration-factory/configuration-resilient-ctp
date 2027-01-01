@@ -11,16 +11,31 @@ import (
 	"github.com/crossplane/function-sdk-go/resource"
 )
 
+// The XR's own Gslb stays in this group: in another one it would be a new object,
+// and the live one would be deleted.
 const (
 	gslbAPIVersion = "k8gb.absa.oss/v1beta1"
 	gslbKind       = "Gslb"
-	gslbCRDName    = "gslbs.k8gb.absa.oss"
 )
 
-// The names under which Crossplane answers.
-const (
-	lookupGslbCRD = "gslb-crd"
-	lookupGslbs   = "gslbs"
+// A gslbGroup is an API group in which k8gb has Gslbs, with the names under
+// which Crossplane answers.
+type gslbGroup struct {
+	apiVersion, crdName    string
+	lookupCRD, lookupGslbs string
+}
+
+// A k8gb has the group k8gb.io since v0.19.0. It brings the older one too, unless
+// it is told not to.
+var (
+	absaOSSGroup = gslbGroup{
+		apiVersion: gslbAPIVersion, crdName: "gslbs.k8gb.absa.oss",
+		lookupCRD: "gslb-crd", lookupGslbs: "gslbs",
+	}
+	k8gbIOGroup = gslbGroup{
+		apiVersion: "k8gb.io/v1beta1", crdName: "gslbs.k8gb.io",
+		lookupCRD: "gslb-crd-k8gb-io", lookupGslbs: "gslbs-k8gb-io",
+	}
 )
 
 // lookups are what this run asks Crossplane for, and the answers so far.
@@ -28,42 +43,76 @@ const (
 // Crossplane calls the function again with the answers until it asks for the
 // same as the time before. To ask for a kind that the cluster doesn't know fails
 // the whole pipeline, so the Gslbs come second, once their CRD is known to be
-// there. That makes three calls at most, of the six that Crossplane allows.
+// there, and those of k8gb.io third. That makes four calls at most, of the six
+// that Crossplane allows.
 type lookups struct {
 	selectors map[string]*fnv1.ResourceSelector
+	answers   map[string][]resource.Required
 	// pending is true while an answer is missing. That there is nothing to be
 	// found is an answer.
 	pending bool
 
-	k8gb  bool             // there is a k8gb: its CRD is there
-	gslbs []map[string]any // in the XR's namespace, by name
+	k8gb bool // there is a k8gb: one of its CRDs is there
+	// gslbs are those of the user in the XR's namespace, by name. The first one
+	// for the hostname counts.
+	gslbs []map[string]any
 }
 
 // lookUp asks for no more than the XR needs to know. Crossplane needs the right
 // to read Gslbs, which it doesn't have by default.
+//
+// So it asks for those of k8gb.io only if none of k8gb.absa.oss decides. Where
+// one does, Crossplane may have the right to read that group only. It couldn't
+// reconcile the XR any more, and a leader that isn't reconciled still says that it
+// leads when another member has taken over.
 func lookUp(p *parameters, namespace string, k8gbInstalled bool, answers map[string][]resource.Required) lookups {
-	l := lookups{selectors: map[string]*fnv1.ResourceSelector{}}
+	l := lookups{selectors: map[string]*fnv1.ResourceSelector{}, answers: answers}
 	if p.gslb.manage && (p.k8gb.install != installAuto || k8gbInstalled) {
 		return l
 	}
 
-	ask := func(name string, selector *fnv1.ResourceSelector) []resource.Required {
-		l.selectors[name] = selector
-		found, ok := answers[name]
-		l.pending = l.pending || !ok
-		return found
-	}
-	crds := ask(lookupGslbCRD, &fnv1.ResourceSelector{
-		ApiVersion: "apiextensions.k8s.io/v1",
-		Kind:       "CustomResourceDefinition",
-		Match:      &fnv1.ResourceSelector_MatchName{MatchName: gslbCRDName},
-	})
-	l.k8gb = len(crds) > 0
-	if p.gslb.manage || !l.k8gb || !servesGslbs(crds[0].Resource.Object) {
+	absaOSS, k8gbIO := l.askCRD(absaOSSGroup), l.askCRD(k8gbIOGroup)
+	l.k8gb = absaOSS != nil || k8gbIO != nil
+	if p.gslb.manage {
 		return l
 	}
-	gslbs := ask(lookupGslbs, &fnv1.ResourceSelector{
-		ApiVersion: gslbAPIVersion,
+	if servesGslbs(absaOSS) {
+		l.gslbs = l.askGslbs(absaOSSGroup, namespace)
+		if servesGslbs(k8gbIO) {
+			l.gslbs = slices.DeleteFunc(l.gslbs, isMigrated)
+		}
+	}
+	decides := func(g map[string]any) bool { return isForHostname(g, p.gslb.hostname) }
+	if !l.pending && servesGslbs(k8gbIO) && !slices.ContainsFunc(l.gslbs, decides) {
+		l.gslbs = append(l.gslbs, l.askGslbs(k8gbIOGroup, namespace)...)
+	}
+	return l
+}
+
+func (l *lookups) ask(name string, selector *fnv1.ResourceSelector) []resource.Required {
+	l.selectors[name] = selector
+	found, ok := l.answers[name]
+	l.pending = l.pending || !ok
+	return found
+}
+
+// askCRD returns nil if there is none.
+func (l *lookups) askCRD(g gslbGroup) map[string]any {
+	crds := l.ask(g.lookupCRD, &fnv1.ResourceSelector{
+		ApiVersion: "apiextensions.k8s.io/v1",
+		Kind:       "CustomResourceDefinition",
+		Match:      &fnv1.ResourceSelector_MatchName{MatchName: g.crdName},
+	})
+	if len(crds) == 0 {
+		return nil
+	}
+	return crds[0].Resource.Object
+}
+
+// askGslbs returns them by name.
+func (l *lookups) askGslbs(g gslbGroup, namespace string) []map[string]any {
+	found := l.ask(g.lookupGslbs, &fnv1.ResourceSelector{
+		ApiVersion: g.apiVersion,
 		Kind:       gslbKind,
 		Namespace:  ptr.To(namespace),
 		// All of them. Without the empty set of labels some versions of Crossplane
@@ -71,13 +120,14 @@ func lookUp(p *parameters, namespace string, k8gbInstalled bool, answers map[str
 		Match: &fnv1.ResourceSelector_MatchLabels{MatchLabels: &fnv1.MatchLabels{}},
 	})
 	// Not every version of Crossplane sorts them.
-	slices.SortFunc(gslbs, func(a, b resource.Required) int {
+	slices.SortFunc(found, func(a, b resource.Required) int {
 		return strings.Compare(a.Resource.GetName(), b.Resource.GetName())
 	})
-	for _, g := range gslbs {
-		l.gslbs = append(l.gslbs, g.Resource.Object)
+	var gslbs []map[string]any
+	for _, f := range found {
+		gslbs = append(gslbs, f.Resource.Object)
 	}
-	return l
+	return gslbs
 }
 
 // servesGslbs says whether the API server knows the kind by now: it doesn't at
@@ -88,4 +138,13 @@ func servesGslbs(crd map[string]any) bool {
 		m, _ := v.(map[string]any)
 		return m["name"] == "v1beta1" && m["served"] == true
 	})
+}
+
+// isMigrated says whether a k8gb with both groups has left the Gslb of
+// k8gb.absa.oss alone, in favor of one of k8gb.io with the same name. The user
+// asks for that with the first label, and k8gb sets the second one when it is
+// done. With either it no longer updates the status.
+func isMigrated(gslb map[string]any) bool {
+	labels, _, _ := unstructured.NestedStringMap(gslb, "metadata", "labels")
+	return labels["k8gb.io/migration-requested"] == "true" || labels["k8gb.io/migrated-to-k8gb-io"] == "true"
 }

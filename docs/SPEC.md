@@ -68,7 +68,7 @@ Each control plane of the set has
 
 | Value | Behavior |
 |---|---|
-| `auto` (default) | Installs k8gb **only if there is none yet**. The function asks Crossplane for the CRD `gslbs.k8gb.absa.oss`, which comes with k8gb. What the package has installed it keeps, so that provider-helm never uninstalls it. |
+| `auto` (default) | Installs k8gb **only if there is none yet**. The function asks Crossplane for the CRDs `gslbs.k8gb.absa.oss` and `gslbs.k8gb.io`, of which every k8gb brings at least one. What the package has installed it keeps, so that provider-helm never uninstalls it. |
 | `never` | Installs nothing. Changed to this later, it uninstalls the k8gb that the package has installed, together with the CRD of the `Gslb`s. |
 | `always` | Installs k8gb without looking, even beside another one. |
 
@@ -89,6 +89,10 @@ package hand over credentials (`extdnsCredentialsSecretName`).
 |---|---|---|
 | `gslb.manage: true` (default) | It creates the `Gslb` once its k8gb is ready. | It creates none. The election goes by priority and heartbeats, and `status.reason` says why. |
 | `gslb.manage: false` | It reads the one that you have created for `gslb.hostname` in the namespace of the `ResilientControlPlane`. | The same. |
+
+Your own `Gslb` can be of the API group `k8gb.absa.oss` or `k8gb.io`, which k8gb has had since
+v0.19.0. If there is one of each for the hostname, that of `k8gb.absa.oss` counts, unless it has one
+of the labels with which k8gb migrates it to `k8gb.io`: k8gb no longer updates its status then.
 
 Crossplane needs rights for `Gslb`s that it doesn't have by default, to create them as well as to
 read yours: [`examples/rbac-k8gb.yaml`](../examples/rbac-k8gb.yaml). The rights with which
@@ -411,8 +415,8 @@ them with a `DeploymentRuntimeConfig`, to which the `Function` of the package re
   `provider-family-azure`, `provider-gcp-storage`), `provider-helm` and `function-auto-ready`, in
   the version ranges of [`upbound.yaml`](../upbound.yaml). All versions of the three cloud providers
   in these ranges know `crossplane.io/poll-interval`.
-- **k8gb** is installed in the version `spec.k8gb.version`. The function reads and creates `Gslb`s
-  of the group `k8gb.absa.oss`. The newer group `k8gb.io` isn't read.
+- **k8gb** is installed in the version `spec.k8gb.version`. The `Gslb` that the package
+  creates is of the group `k8gb.absa.oss`. Your own can also be of the newer `k8gb.io`.
 - **The times assume** that Crossplane runs the function about once a minute, and that the providers
   have a poll interval (`--poll`) below 20 minutes; the default is 10.
 - **The clocks** of the control planes have to agree within a few seconds: the age of a heartbeat is

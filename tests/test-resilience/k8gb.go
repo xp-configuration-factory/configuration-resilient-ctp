@@ -283,6 +283,13 @@ func k8gbCases() []testCase {
 			cluster: k8gbWith(),
 			reason:  leads + "; no Gslb is created, because this package didn't install the k8gb that is there",
 		},
+		// It may have the group k8gb.io only.
+		{
+			name:    "k8gb-auto-with-a-k8gb-of-someone-else-without-the-old-group",
+			me:      me,
+			k8gb:    object{"install": "auto"},
+			cluster: []object{gslbCRDOf(k8gbIO, true)},
+		},
 		// It may still be coming up.
 		{
 			name:    "k8gb-auto-with-a-k8gb-of-someone-else-that-is-new",

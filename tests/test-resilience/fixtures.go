@@ -241,8 +241,13 @@ const (
 	releaseKind       = string(helmv1beta1.ReleaseKindRelease)
 
 	// The project has no model for a Gslb.
-	gslbAPIVersion = "k8gb.absa.oss/v1beta1"
+	gslbAPIVersion = absaOSS + "/v1beta1"
 	gslbKind       = "Gslb"
+
+	// The API groups of the Gslbs. k8gb has the second one since v0.19.0, and
+	// brings the first one too unless it is told not to.
+	absaOSS = "k8gb.absa.oss"
+	k8gbIO  = "k8gb.io"
 )
 
 // The names of the composed objects, in metadata.name and in the annotation.
@@ -334,8 +339,10 @@ func passive(health object) object {
 // serving is k8gb's verdict on a geo that is healthy and active.
 func serving() object { return active(object{hostname: healthy}) }
 
-// gslbCRD is the CRD of the Gslbs, which comes with every k8gb.
-func gslbCRD(established bool) object {
+// gslbCRD is the CRD of the Gslbs of the group k8gb.absa.oss.
+func gslbCRD(established bool) object { return gslbCRDOf(absaOSS, established) }
+
+func gslbCRDOf(group string, established bool) object {
 	status := "False"
 	if established {
 		status = "True"
@@ -343,9 +350,9 @@ func gslbCRD(established bool) object {
 	return object{
 		"apiVersion": "apiextensions.k8s.io/v1",
 		"kind":       "CustomResourceDefinition",
-		"metadata":   object{"name": "gslbs.k8gb.absa.oss"},
+		"metadata":   object{"name": "gslbs." + group},
 		"spec": object{
-			"group":    "k8gb.absa.oss",
+			"group":    group,
 			"names":    object{"kind": gslbKind, "plural": "gslbs"},
 			"scope":    "Namespaced",
 			"versions": []object{{"name": "v1beta1", "served": true, "storage": true}},
@@ -356,6 +363,24 @@ func gslbCRD(established bool) object {
 
 // k8gbWith is a k8gb on the control plane, and the Gslbs.
 func k8gbWith(gslbs ...object) []object { return append([]object{gslbCRD(true)}, gslbs...) }
+
+// k8gbWithBothGroups is a k8gb that has the Gslbs of both groups.
+func k8gbWithBothGroups(gslbs ...object) []object {
+	return append(k8gbWith(gslbCRDOf(k8gbIO, true)), gslbs...)
+}
+
+// inK8gbIO is the Gslb in the group k8gb.io.
+func inK8gbIO(gslb object) object {
+	gslb["apiVersion"] = k8gbIO + "/v1beta1"
+	return gslb
+}
+
+// migrated is a Gslb of the group k8gb.absa.oss that k8gb has moved to the group
+// k8gb.io. It no longer updates the status of this one.
+func migrated(gslb object) object {
+	gslb["metadata"].(object)["labels"] = object{"k8gb.io/migrated-to-k8gb-io": "true"}
+	return gslb
+}
 
 // userGslb is a Gslb for host that the composition didn't make, with k8gb's
 // verdict.

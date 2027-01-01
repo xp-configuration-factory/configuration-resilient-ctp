@@ -292,21 +292,25 @@ spec:
                         found a k8gb of someone else.
 
                         With false, a Gslb of your own counts in the same way:
-                        one of the API group k8gb.absa.oss for gslb.hostname, in
-                        the namespace of this object. While k8gb reports it
-                        unhealthy, or reports nothing yet, or sends the traffic
-                        elsewhere, this member doesn't lead. One that names its
-                        ingress in resourceRef counts once k8gb has reported on
-                        the hostname. Of several for the hostname the first by
-                        name counts. If there is none, priority and heartbeats
+                        one for gslb.hostname in the namespace of this object,
+                        of the API group k8gb.absa.oss or k8gb.io. While k8gb
+                        reports it unhealthy, or reports nothing yet, or sends
+                        the traffic elsewhere, this member doesn't lead. One
+                        that names its ingress in resourceRef counts once k8gb
+                        has reported on the hostname. Of several for the
+                        hostname the first by name counts, and one of
+                        k8gb.absa.oss before one of k8gb.io. One of
+                        k8gb.absa.oss that k8gb has migrated to k8gb.io no
+                        longer counts. If there is none, priority and heartbeats
                         alone decide, and status.reason says that none was
                         found.
 
-                        In both cases Crossplane needs rights for
-                        gslbs.k8gb.absa.oss that it doesn't have by default: with
-                        true to manage them, with false to get, list and watch
-                        them as soon as k8gb is on the control plane. Without
-                        them this object is no longer reconciled.
+                        In both cases Crossplane needs rights that it doesn't
+                        have by default: with true to manage
+                        gslbs.k8gb.absa.oss, with false to get, list and watch
+                        these and gslbs.k8gb.io as soon as k8gb is on the
+                        control plane. Without them this object is no longer
+                        reconciled.
                       default: true
                     ingressClassName:
                       type: string
@@ -347,9 +351,10 @@ spec:
                       description: >-
                         Whether this package installs k8gb. auto does if there
                         is none on the control plane yet, which it tells by the
-                        CRD gslbs.k8gb.absa.oss. What it has installed it keeps.
-                        always installs it without looking, even beside another
-                        k8gb. never installs nothing.
+                        CRDs gslbs.k8gb.absa.oss and gslbs.k8gb.io: with either
+                        there is one. What it has installed it keeps. always
+                        installs it without looking, even beside another k8gb.
+                        never installs nothing.
 
                         On a k8gb that this package hasn't installed it creates
                         no Gslb. For k8gb to have a say in who leads there,
