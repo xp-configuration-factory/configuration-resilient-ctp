@@ -76,10 +76,11 @@ func decide(p *parameters, signal gslbSignal, own peer, peers []peer, prior prio
 		reasons = append(reasons, fmt.Sprintf("GSLB not eligible (healthy=%s, active=%s)",
 			pythonBool(signal.healthy), pythonBool(signal.active)))
 	}
-	reasons = append(reasons, blockedBy(higher, signal.found && signal.active && p.gslb.strategy == strategyFailover)...)
+	failedOver := signal.found && signal.active && p.gslb.strategy == strategyFailover
+	reasons = append(reasons, blockedBy(higher, failedOver)...)
 
 	if len(reasons) == 0 {
-		w := waitToLead(p, own, higher, lower, prior, now)
+		w := waitToLead(p, own, higher, lower, failedOver, prior, now)
 		if w.reason != "" {
 			reasons = append(reasons, w.reason)
 		}
@@ -145,7 +146,9 @@ type wait struct {
 	candidateSince, announcedSince int    // see decision
 }
 
-func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus, now time.Time) wait {
+// waitToLead says what a member waits for that blockedBy finds nobody in the way
+// of. failedOver is the same as there.
+func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, prior priorStatus, now time.Time) wait {
 	var leading []string
 	for _, other := range lower {
 		if other.fresh && other.role == roleLeader {
@@ -168,7 +171,10 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus
 	if since <= 0 {
 		return wait{reason: "promotion candidate; starting hysteresis", candidateSince: epoch}
 	}
-	first := goFirst(p, higher)
+	var first []string
+	if failedOver { // otherwise all those before this one are dead
+		first = goFirst(p, higher)
+	}
 	turn := window + len(first)*p.heartbeat.turn()
 	elapsed := epoch - since
 	switch {
@@ -184,9 +190,9 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, prior priorStatus
 }
 
 // goFirst are the members with a higher priority that can take over before this
-// one from the one with the highest: all but those that are dead. They aren't in
-// the way, so they are standbys or can't be read, and nothing says whether k8gb
-// calls their geos healthy.
+// one from the one with the highest under failover: all but those that are dead.
+// They aren't in the way, so they are standbys or can't be read, and nothing says
+// whether k8gb calls their geos healthy.
 func goFirst(p *parameters, higher []peer) []string {
 	highest := slices.MinFunc(higher, func(a, b peer) int { return a.priority - b.priority })
 	// The heartbeat of a living member can look dead until it is read again.

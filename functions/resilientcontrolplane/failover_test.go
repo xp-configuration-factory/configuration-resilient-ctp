@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -342,5 +343,48 @@ func TestThirdMemberLetsOthersGoFirst(t *testing.T) {
 	got := decide(p, serving, peer{}, []peer{gone, alive("b", 2, roleStandby), unreadable("c", 3)}, waitedFor(899), at(now))
 	if want := "hysteresis 899s/900s, as ['b', 'c'] can take over first"; got.reason != want {
 		t.Errorf("the fourth member: %q, want %q", got.reason, want)
+	}
+}
+
+// Only under failover can a member take over beside others that may be alive. With
+// another strategy and without a Gslb the third one gets this far only when the
+// other two are dead, so it doesn't wait for the second one, also not right after
+// its heartbeat has expired.
+func TestNobodyGoesFirstWithoutFailover(t *testing.T) {
+	serving := gslbSignal{found: true, healthy: true, active: true}
+	cases := map[string]struct {
+		strategy string
+		signal   gslbSignal
+	}{
+		"RoundRobin":  {"roundRobin", serving},
+		"Geoip":       {"geoip", serving},
+		"WithoutGslb": {strategyFailover, gslbSignal{healthy: true, active: true}},
+	}
+	for name, tc := range cases {
+		for _, times := range []setTimes{{180, 60, 3}, {180, 60, 1}, {3600, 60, 3}} {
+			t.Run(fmt.Sprintf("%s/%+v", name, times), func(t *testing.T) {
+				p := times.member("c", 3)
+				p.gslb.strategy = tc.strategy
+				hysteresis := times.hysteresisPeriods * times.writeThrottle
+				var prior priorStatus
+				for waited := 0; waited <= hysteresis; waited += 10 {
+					expired := times.freshnessTTL + 1 + waited
+					peers := []peer{aged(dead("a", 1, roleLeader), expired), aged(dead("b", 2, roleStandby), expired)}
+					got := decide(p, tc.signal, peer{}, peers, prior, at(now+waited))
+
+					want := decision{role: roleStandby, candidateSince: now, reason: fmt.Sprintf("hysteresis %ds/%ds", waited, hysteresis)}
+					switch waited {
+					case 0:
+						want.reason = "promotion candidate; starting hysteresis"
+					case hysteresis:
+						want = decision{role: roleLeader, reason: reasonLeads, handoffTime: at(now + waited).UTC().Format(time.RFC3339)}
+					}
+					if diff := cmp.Diff(want, got, cmp.AllowUnexported(decision{})); diff != "" {
+						t.Fatalf("after %d seconds (-want +got):\n%s", waited, diff)
+					}
+					prior = priorStatus{role: got.role, selfHeartbeatEpoch: now + waited, promotionCandidateSince: got.candidateSince}
+				}
+			})
+		}
 	}
 }
