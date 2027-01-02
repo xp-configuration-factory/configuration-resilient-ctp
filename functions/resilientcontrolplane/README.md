@@ -9,7 +9,7 @@ a leader among the control planes of a set, and composes the heartbeats by which
 |---|---|
 | `fn.go` | reads the request, composes, writes the response; the only file that handles the response |
 | `input.go`, `params.go` | everything a run needs, read once: the spec with its defaults, and what the observed resources say |
-| `lookups.go` | what the function asks Crossplane for: the CRDs of the `Gslb`s, and the `Gslb`s of the user |
+| `lookups.go` | what the function asks Crossplane for: the CRDs of the `Gslb`s, the `Gslb`s of the user, and the successor of the XR's own one |
 | `peers.go` | the keys and values of a heartbeat, and what one says about its member |
 | `election.go` | who leads, and why |
 | `direct.go`, `directaws.go`, `directazure.go`, `directgcp.go` | `heartbeat.read: directApi`: reading the heartbeats of the peers from their clouds |
@@ -29,6 +29,8 @@ a leader among the control planes of a set, and composes the heartbeats by which
   the control plane doesn't have fails the whole pipeline, so the `Gslb`s are asked for only once their CRD is there.
 - To ask for a kind that Crossplane may not read stops the XR as well. So the `Gslb`s of `k8gb.io` are asked for only if none of
   `k8gb.absa.oss` decides: `examples/rbac-k8gb.yaml` once granted only those.
+- The XR's own `Gslb` is composed in `k8gb.absa.oss` for good, also after k8gb has migrated it to `k8gb.io`. Only its verdict then
+  comes from the successor, which k8gb has created and nobody composes.
 - A heartbeat that can't be read never means that its member is dead. One without a time in epoch seconds counts as one that can't be
   read. With `directApi` the log of the function says why it can't be read.
 - A direct read is one request with one right in each cloud. `examples/directapi-heartbeat.yaml` lists them, and users give the

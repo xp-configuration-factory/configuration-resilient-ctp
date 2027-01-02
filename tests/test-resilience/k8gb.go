@@ -338,6 +338,22 @@ func k8gbCases() []testCase {
 			releases: both,
 			more:     []object{gslb{strategy: object{"type": "failover", "primaryGeoTag": "us"}}.composed()},
 		},
+		// Nor does a migration remove it: it stays what it is, and its successor only
+		// has the say. The verdict of the old one would make this member a standby.
+		{
+			name:    "k8gb-stays-with-a-migrated-gslb",
+			me:      me,
+			k8gb:    object{"install": "auto"},
+			manage:  true,
+			cluster: k8gbWithBothGroups(successorOfOwnGslb(serving())),
+			observed: []object{
+				observedRelease(operatorName, true), observedRelease(ingressName, true),
+				migrated(observedOwnGslb(active(object{hostname: unhealthy}))),
+			},
+			reason:   leads,
+			releases: both,
+			more:     []object{gslb{strategy: object{"type": "failover", "primaryGeoTag": "us"}}.composed()},
+		},
 		// Nothing is observed, and the composite resource still lists a release.
 		{
 			name:     "k8gb-stays-with-nothing-observed",

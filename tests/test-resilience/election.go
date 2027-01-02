@@ -374,6 +374,34 @@ func electionCases() []testCase {
 			want: status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
 		},
 
+		// The composition's own one is migrated in the same way. It is observed, and
+		// its successor is asked for.
+		{
+			name: "migrated-own-gslb-yields-to-its-successor", me: first, members: []member{first},
+			spec:     object{"gslb": object{"manage": true}},
+			observed: []object{migrated(observedOwnGslb(serving()))},
+			cluster:  k8gbWithBothGroups(successorOfOwnGslb(active(object{hostname: unhealthy}))),
+			want:     status{role: "standby", reason: "GSLB not eligible (healthy=False, active=True)", unhealthy: true},
+		},
+		// Until then k8gb keeps the status of the own one up to date, and a Gslb of
+		// the same name in the other group means nothing.
+		{
+			name: "own-gslb-counts-while-it-is-not-migrated", me: first, members: []member{first},
+			spec:     object{"gslb": object{"manage": true}},
+			observed: []object{observedOwnGslb(serving())},
+			cluster:  k8gbWithBothGroups(successorOfOwnGslb(active(object{hostname: unhealthy}))),
+			want:     status{role: "leader", reason: leads},
+		},
+		// k8gb has created the successor and not reported on it yet: that alone
+		// doesn't cost a healthy member the leadership.
+		{
+			name: "migrated-own-gslb-counts-until-k8gb-reports-on-its-successor", me: first, members: []member{first},
+			spec:     object{"gslb": object{"manage": true}},
+			observed: []object{migrated(observedOwnGslb(serving()))},
+			cluster:  k8gbWithBothGroups(successorOfOwnGslb(object{})),
+			want:     status{role: "leader", reason: leads},
+		},
+
 		// --- A peer with a higher priority that can't be read -----------------
 
 		// Not to see it isn't to know that it is dead.

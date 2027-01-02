@@ -125,13 +125,13 @@ one object:
    delegate to it. These live outside any cluster.
 2. **A one-time RBAC bootstrap**, with k8gb — provider-helm needs broad rights to
    install k8gb's cluster-scoped resources, and Crossplane needs rights on
-   `k8gb.absa.oss/gslbs`, and to read a `Gslb` of your own on those and
-   `k8gb.io/gslbs`. A Kubernetes package **cannot grant itself** these (the API
-   server's privilege-escalation guard forbids it). So this bootstrap is applied
-   once per control plane by whoever sets up the control planes, shipped as
-   `examples/providerconfig-helm.yaml` and `examples/rbac-k8gb.yaml`. The intent
-   is to fold it into the control-plane provisioning layer so operators never
-   run it by hand either.
+   `k8gb.absa.oss/gslbs`, and on `k8gb.io/gslbs` to read a `Gslb` of your own or
+   the one that replaces the package's after a migration. A Kubernetes package
+   **cannot grant itself** these (the API server's privilege-escalation guard
+   forbids it). So this bootstrap is applied once per control plane by whoever
+   sets up the control planes, shipped as `examples/providerconfig-helm.yaml` and
+   `examples/rbac-k8gb.yaml`. The intent is to fold it into the control-plane
+   provisioning layer so operators never run it by hand either.
 
 The `Gslb` is a non-managed resource, so — like other non-MR side effects
 (§2) — it sits **outside** the managementPolicies toggle. That is correct: the

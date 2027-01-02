@@ -382,6 +382,12 @@ func migrated(gslb object) object {
 	return gslb
 }
 
+// successorOfOwnGslb is what k8gb creates in the group k8gb.io when it migrates the
+// Gslb of the composition: one of the same name that has the ingress by reference.
+func successorOfOwnGslb(status object) object {
+	return inK8gbIO(withoutHost(userGslb(gslbName, "", status)))
+}
+
 // userGslb is a Gslb for host that the composition didn't make, with k8gb's
 // verdict.
 func userGslb(name, host string, status object) object {

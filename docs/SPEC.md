@@ -94,6 +94,17 @@ Your own `Gslb` can be of the API group `k8gb.absa.oss` or `k8gb.io`, which k8gb
 v0.19.0. If there is one of each for the hostname, that of `k8gb.absa.oss` counts, unless it has one
 of the labels with which k8gb migrates it to `k8gb.io`: k8gb no longer updates its status then.
 
+The `Gslb` that the package creates is of the group `k8gb.absa.oss`. From v0.19.0 on, k8gb posts an
+event on it that asks for its migration. The package doesn't need one. If you label it all the same:
+
+- The package's `Gslb` stays. Don't delete it: Crossplane would create it again, and without the
+  label k8gb would act on both.
+- k8gb creates one of `k8gb.io` with the same name. It decides once k8gb has reported on it; until
+  then the last verdict on the old one counts.
+- k8gb no longer reads the old one, so changes of `spec.gslb` don't reach it any more. Make them in
+  the new `Gslb` and its `Ingress` too. The package doesn't delete these two with the
+  `ResilientControlPlane`.
+
 Crossplane needs rights for `Gslb`s that it doesn't have by default, to create them as well as to
 read yours: [`examples/rbac-k8gb.yaml`](../examples/rbac-k8gb.yaml). The rights with which
 provider-helm installs the charts are in
@@ -415,7 +426,8 @@ them with a `DeploymentRuntimeConfig`, to which the `Function` of the package re
   the version ranges of [`upbound.yaml`](../upbound.yaml). All versions of the three cloud providers
   in these ranges know `crossplane.io/poll-interval`.
 - **k8gb** is installed in the version `spec.k8gb.version`. The `Gslb` that the package
-  creates is of the group `k8gb.absa.oss`. Your own can also be of the newer `k8gb.io`.
+  creates is of the group `k8gb.absa.oss`, and k8gb can migrate it (§4.1). Your own can also be of
+  the newer `k8gb.io`.
 - **The times assume** that Crossplane runs the function about once a minute, and that the providers
   have a poll interval (`--poll`) below 20 minutes; the default is 10.
 - **The clocks** of the control planes have to agree within a few seconds: the age of a heartbeat is

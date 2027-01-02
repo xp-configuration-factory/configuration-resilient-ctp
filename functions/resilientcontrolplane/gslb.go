@@ -27,9 +27,9 @@ type gslbSignal struct {
 	missing string
 }
 
-// readGslbs takes the signal from the XR's own Gslb or, without one, from the
-// first of the others that is for the hostname. Without any both answers are
-// yes, so that the heartbeats and the priorities decide alone.
+// readGslbs takes the signal from the XR's own Gslb (see lookups.own) or, without
+// one, from the first of the others that is for the hostname. Without any both
+// answers are yes, so that the heartbeats and the priorities decide alone.
 //
 // The own one counts also right after the hostname has changed, while it is
 // still for the old one: it has no records for the new one, so the geo isn't
@@ -100,7 +100,8 @@ func whyNoGslb(in *input) string {
 // It waits until the cluster knows the kind, which comes with the k8gb of this
 // XR: the API server refuses it before. Once there is a Gslb it stays, whatever
 // becomes of k8gb's release. On a k8gb of someone else there is none, so that the
-// XR's Gslb is always a sign of a k8gb of its own (see installsK8gb).
+// XR's Gslb is always a sign of a k8gb of its own (see installsK8gb). That holds
+// after its migration too: it stays as it is, and its successor is k8gb's.
 type gslb struct{ noValidate }
 
 func (gslb) Build(in *input) (built, error) {

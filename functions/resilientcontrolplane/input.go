@@ -75,20 +75,20 @@ func newInput(ctx context.Context, req *fnv1.RunFunctionRequest, now time.Time, 
 	for _, name := range []resource.Name{keyIngressNginx, keyK8gbOperator, keyGslb} {
 		in.k8gbInstalled = in.k8gbInstalled || isComposed(oxr, observed, name)
 	}
-	in.lookups = lookUp(p, in.namespace, in.k8gbInstalled, answers)
-	if in.lookups.pending {
-		return in, nil
-	}
 	var ownGslb map[string]any
 	if o, ok := observed[keyGslb]; ok {
 		ownGslb = o.Resource.Object
+	}
+	in.lookups = lookUp(p, in.namespace, in.k8gbInstalled, ownGslb, answers)
+	if in.lookups.pending {
+		return in, nil
 	}
 	operator, hasOperator := observed[keyK8gbOperator]
 	// Not isComposed: the XR still lists its Gslb after the CRD is gone, and to
 	// compose it then fails.
 	in.gslbCRD = ownGslb != nil || hasOperator && hasTrueCondition(operator.Resource.Object, "Ready")
 
-	in.signal = readGslbs(ownGslb, in.lookups.gslbs, p.gslb.hostname)
+	in.signal = readGslbs(in.lookups.own, in.lookups.gslbs, p.gslb.hostname)
 	if !in.signal.found {
 		in.signal.missing = whyNoGslb(in)
 	}

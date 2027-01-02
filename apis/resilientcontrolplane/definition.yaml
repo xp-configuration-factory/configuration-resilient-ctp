@@ -289,7 +289,12 @@ spec:
                         in the namespace of this object. It does so once the
                         k8gb that it has installed is ready. So no Gslb is
                         created with k8gb.install never, nor where auto has
-                        found a k8gb of someone else.
+                        found a k8gb of someone else. It is of the API group
+                        k8gb.absa.oss. If you have k8gb migrate it to k8gb.io,
+                        it stays, and the Gslb of the same name that k8gb
+                        creates counts in its place once k8gb has reported on
+                        it. Later changes of spec.gslb no longer reach k8gb
+                        then.
 
                         With false, a Gslb of your own counts in the same way:
                         one for gslb.hostname in the namespace of this object,
@@ -307,10 +312,10 @@ spec:
 
                         In both cases Crossplane needs rights that it doesn't
                         have by default: with true to manage
-                        gslbs.k8gb.absa.oss, with false to get, list and watch
-                        these and gslbs.k8gb.io as soon as k8gb is on the
-                        control plane. Without them this object is no longer
-                        reconciled.
+                        gslbs.k8gb.absa.oss, and after a migration to get, list
+                        and watch gslbs.k8gb.io; with false to get, list and
+                        watch both as soon as k8gb is on the control plane.
+                        Without them this object is no longer reconciled.
                       default: true
                     ingressClassName:
                       type: string

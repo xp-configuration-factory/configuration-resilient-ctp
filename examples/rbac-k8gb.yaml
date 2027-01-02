@@ -4,15 +4,18 @@
 # read one of your own. Scoped to exactly these APIs — not cluster-admin.
 #
 # It is needed with either value of gslb.manage:
-#   true   the composition creates the Gslb: all the verbs below.
+#   true   the composition creates the Gslb: all the verbs below on those of
+#          k8gb.absa.oss. Once you have k8gb migrate it to k8gb.io, with the label
+#          k8gb.io/migration-requested, the composition reads the new one: get,
+#          list and watch on those of k8gb.io.
 #   false  the composition reads the Gslb that you made yourself, as soon as k8gb
 #          is on the control plane: get, list and watch on gslbs are enough, in
 #          both API groups. k8gb has had the group k8gb.io since v0.19.0.
 # Without it Crossplane can't reconcile the ResilientControlPlane. With false it
-# waits for the Gslbs until it times out, and the object says so in Synced. So
-# apply this before you set gslb.manage to false, and again before you upgrade
-# from a version of the package that didn't read a Gslb of your own, or none of
-# the group k8gb.io.
+# waits for the Gslbs until it times out, and the object says so in Synced; with
+# true it does so after a migration. So apply this before you set gslb.manage to
+# false or have the Gslb migrated, and again before you upgrade from a version of
+# the package that didn't read a Gslb of your own, or none of the group k8gb.io.
 #
 # This is the ONLY extra RBAC either path needs; ideally it is folded
 # into configuration-aws-ctp (or the Space blueprint) so operators/users never
@@ -34,7 +37,8 @@ rules:
   - apiGroups: ["k8gb.absa.oss"]
     resources: ["gslbs", "gslbs/status"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # The composition only reads these, with gslb.manage false.
+  # The composition only reads these: with gslb.manage false, and with true after
+  # a migration.
   - apiGroups: ["k8gb.io"]
     resources: ["gslbs"]
     verbs: ["get", "list", "watch"]

@@ -313,6 +313,10 @@ func TestLookups(t *testing.T) {
 			Match: &fnv1.ResourceSelector_MatchLabels{MatchLabels: &fnv1.MatchLabels{}},
 		}
 	}
+	successor := &fnv1.ResourceSelector{
+		ApiVersion: "k8gb.io/v1beta1", Kind: "Gslb", Namespace: ptr.To("team-a"),
+		Match: &fnv1.ResourceSelector_MatchName{MatchName: "gslb-app"},
+	}
 	// wanted are the CRDs, and what else there is.
 	wanted := func(names ...string) map[string]*fnv1.ResourceSelector {
 		all := map[string]*fnv1.ResourceSelector{
@@ -321,6 +325,7 @@ func TestLookups(t *testing.T) {
 		for _, n := range names {
 			all[n] = map[string]*fnv1.ResourceSelector{
 				"gslbs": gslbsOf("k8gb.absa.oss/v1beta1"), "gslbs-k8gb-io": gslbsOf("k8gb.io/v1beta1"),
+				"gslb-successor": successor,
 			}[n]
 		}
 		return all
@@ -328,6 +333,10 @@ func TestLookups(t *testing.T) {
 	there, thereIO := crd("True", true), crdOf(k8gbIO, "True", true)
 	shop := func() obj { return userGslb("team-a", "shop", "app.example.com", "Healthy") }
 	operator := obj{"k8gb-operator": obj{"apiVersion": "helm.m.crossplane.io/v1beta1", "kind": "Release"}}
+	own := func() obj { return userGslb("team-a", "gslb-app", "app.example.com", "Healthy") }
+	observedOwn := obj{"gslb-app": own()}
+	migratedOwn := obj{"gslb-app": labelled("k8gb.io/migrated-to-k8gb-io", "true", own())}
+	ofK8gbIO := map[string]*fnv1.ResourceSelector{"gslb-crd-k8gb-io": crdNamed("gslbs.k8gb.io")}
 
 	cases := map[string]struct {
 		install  string
@@ -364,6 +373,22 @@ func TestLookups(t *testing.T) {
 		"AutoWithK8gbOfItsOwn": {install: "auto", observed: operator, cluster: []obj{there}, calls: 1},
 		"Never":                {install: "never", cluster: []obj{there, thereIO}, calls: 1},
 		"Always":               {install: "always", cluster: []obj{there, thereIO}, calls: 1},
+
+		// The XR's own Gslb is observed without being asked for. Only after its
+		// migration there is something to ask.
+		"OwnGslb":      {install: "auto", observed: observedOwn, cluster: []obj{there, thereIO}, calls: 1},
+		"OwnGslbNever": {install: "never", observed: observedOwn, cluster: []obj{there, thereIO}, calls: 1},
+		"OwnGslbMigrated": {
+			install: "auto", observed: migratedOwn, cluster: []obj{there, thereIO, inK8gbIO(own())}, calls: 3,
+			want: map[string]*fnv1.ResourceSelector{"gslb-crd-k8gb-io": crdNamed("gslbs.k8gb.io"), "gslb-successor": successor},
+		},
+		"OwnGslbMigratedWithoutK8gbIO":       {install: "auto", observed: migratedOwn, cluster: []obj{there}, want: ofK8gbIO, calls: 2},
+		"OwnGslbMigratedK8gbIONotYetServing": {install: "auto", observed: migratedOwn, cluster: []obj{there, crdOf(k8gbIO, "False", true)}, want: ofK8gbIO, calls: 2},
+		// manage was true before. The XR's Gslb is still there.
+		"UnmanagedOwnGslbMigrated": {
+			install: "never", unmanage: true, observed: migratedOwn, cluster: []obj{there, thereIO, inK8gbIO(own())},
+			want: wanted("gslbs", "gslbs-k8gb-io", "gslb-successor"), calls: 4,
+		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -515,6 +540,82 @@ func TestGslbOfTheUser(t *testing.T) {
 			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{Composite: xr(t, spec, leading())}}, tc.cluster...)
 			if got := status(rsp)["reason"]; got != tc.want {
 				t.Errorf("reason:\nwant %s\ngot  %v", tc.want, got)
+			}
+		})
+	}
+}
+
+// After its migration the XR's own Gslb says what it said before, and k8gb reports
+// on the successor of the same name.
+func TestOwnGslbMigrated(t *testing.T) {
+	const (
+		host                = "app.example.com"
+		ill                 = "GSLB not eligible (healthy=False, active=True)"
+		requested, migrated = "k8gb.io/migration-requested", "k8gb.io/migrated-to-k8gb-io"
+	)
+	own := func(health string) obj { return userGslb("team-a", "gslb-app", host, health) }
+	// successor has the ingress by reference, as k8gb creates it. So the hostname is
+	// only in its status.
+	successor := func(health string) obj {
+		g := inK8gbIO(own(health))
+		g["spec"] = obj{"resourceRef": obj{"apiVersion": "networking.k8s.io/v1", "kind": "Ingress", "name": "gslb-app"}}
+		return g
+	}
+	unreported := successor("")
+	delete(unreported, "status")
+	cases := map[string]struct {
+		own           obj
+		unmanage      bool
+		cluster       []obj // besides the CRDs
+		withoutK8gbIO bool
+		want          string
+	}{
+		"Unhealthy":       {own: labelled(migrated, "true", own("Healthy")), cluster: []obj{successor("Unhealthy")}, want: ill},
+		"Healthy":         {own: labelled(migrated, "true", own("Unhealthy")), cluster: []obj{successor("Healthy")}, want: reasonLeads},
+		"OnlyRequested":   {own: labelled(requested, "true", own("Healthy")), cluster: []obj{successor("Unhealthy")}, want: ill},
+		"NotMigrated":     {own: own("Healthy"), cluster: []obj{successor("Unhealthy")}, want: reasonLeads},
+		"NoLongerManaged": {own: labelled(migrated, "true", own("Healthy")), unmanage: true, cluster: []obj{successor("Unhealthy")}, want: ill},
+		// The Gslb of the user is for the same hostname, and comes first by name.
+		"BesideOneOfTheUser": {
+			own:     labelled(migrated, "true", own("Healthy")),
+			cluster: []obj{inK8gbIO(userGslb("team-a", "a", host, "Healthy")), successor("Unhealthy")}, want: ill,
+		},
+
+		// Until k8gb has reported on a successor the last verdict counts. Otherwise a
+		// migration would take the leadership from a healthy member.
+		"NoSuccessorYet":     {own: labelled(requested, "true", own("Healthy")), want: reasonLeads},
+		"NoSuccessorYetIll":  {own: labelled(requested, "true", own("Unhealthy")), want: ill},
+		"SuccessorIsNew":     {own: labelled(migrated, "true", own("Healthy")), cluster: []obj{unreported}, want: reasonLeads},
+		"SuccessorElsewhere": {own: labelled(migrated, "true", own("Healthy")), cluster: []obj{inK8gbIO(userGslb("team-b", "gslb-app", host, "Unhealthy"))}, want: reasonLeads},
+		// A k8gb without the group k8gb.io doesn't know the labels.
+		"LabelledWithoutK8gbIO": {own: labelled(requested, "true", own("Unhealthy")), withoutK8gbIO: true, want: ill},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			spec := set()
+			spec["k8gb"] = obj{"install": "auto"}
+			spec["gslb"].(obj)["manage"] = !tc.unmanage
+			cluster := append([]obj{crd("True", true)}, tc.cluster...)
+			if !tc.withoutK8gbIO {
+				cluster = append(cluster, crdOf(k8gbIO, "True", true))
+			}
+			rsp := run(t, noCloud{}, &fnv1.RunFunctionRequest{Observed: &fnv1.State{
+				Composite: xr(t, spec, leading()), Resources: map[string]*fnv1.Resource{"gslb-app": mustResource(t, tc.own)},
+			}}, cluster...)
+			if got := status(rsp)["reason"]; got != tc.want {
+				t.Errorf("reason:\nwant %s\ngot  %v", tc.want, got)
+			}
+			if tc.unmanage {
+				return
+			}
+			// The live object stays, in its group: without it the XR would lose the sign
+			// of its own k8gb, and a new group means a new object.
+			g := rsp.GetDesired().GetResources()["gslb-app"].GetResource().AsMap()
+			if g["apiVersion"] != "k8gb.absa.oss/v1beta1" {
+				t.Errorf("gslb-app: want it composed in k8gb.absa.oss, got %v", g)
+			}
+			if diff := cmp.Diff(sorted(heartbeatNames, releaseNames, gslbNames), names(rsp)); diff != "" {
+				t.Errorf("composed (-want +got):\n%s", diff)
 			}
 		})
 	}
