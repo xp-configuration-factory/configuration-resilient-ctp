@@ -49,10 +49,19 @@ no other member is in its way, and it has waited long enough. In the way is:
   is alive as `leader`;
 - a member with a higher number that is alive as `leader`, until it has stepped down.
 
-[`SPEC.md`](./SPEC.md) §6 has the whole rule. The package only decides. What a standby may
-do with a resource is the job of `function-management-policies`: on the leader each managed
-resource keeps the `managementPolicies` of its composition, on a standby they are
-`['Observe']`.
+How it waits depends on which member it is:
+
+- **The one with the lowest number** announces that it leads before it does: its heartbeat
+  says `leader`, while its `status.role` is still `standby`.
+- **Any other** waits for the hysteresis, in case the one before it comes back.
+- **From the third on, under `failover`**, members take turns: each also lets those between
+  the first and itself go first, unless they are dead, and then announces its takeover in the
+  same way.
+
+[`SPEC.md`](./SPEC.md) §6 has the whole rule, and §7 the waits. The package only
+decides. What a standby may do with a resource is the job of `function-management-policies`:
+on the leader each managed resource keeps the `managementPolicies` of its composition, on a
+standby they are `['Observe']`.
 
 ## Failover & failback sequence
 
@@ -70,9 +79,9 @@ sequenceDiagram
   B->>B: heartbeat of A older than 180 s: A is dead
   B->>B: wait 180 s (hysteresis)
   B->>S3: lead: manage the same bucket (intended policy)
-  Note over A: Back — writes its heartbeat again, as standby
-  B->>B: A is alive and comes first: step down
+  Note over A: Back — its heartbeat says leader from the first run on,<br/>its status.role is still standby
+  B->>B: heartbeat of A says leader: step down
   B-->>S3: observe ['Observe']
-  A->>A: B has stepped down: wait 90 s, to read all heartbeats again
+  A->>A: B has stepped down, and A has announced itself for at least 240 s
   A->>S3: lead: manage the same bucket (intended policy)
 ```

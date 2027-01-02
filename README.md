@@ -123,7 +123,7 @@ AWS account and region or Azure subscription, and for GCP one that is free among
 all buckets of Cloud Storage.
 
 `kubectl get resilientcontrolplanes -o wide` shows who leads, and why. A new set
-gets its first leader after about 2 minutes.
+gets its first leader after about 4 to 6 minutes.
 
 More examples:
 
@@ -199,16 +199,22 @@ With the default times, without a `Gslb`:
 | It waits, in case the leader comes back | 3 minutes |
 | It leads | up to 1 minute |
 | **From the death of the leader to the next one** | **4 to 8 minutes, mostly about 6** |
-| The old leader comes back, and leads again | 2 to 6 minutes |
+| The old leader comes back, and leads again | 4 to 6 minutes, with [`directApi`](#heartbeat-read-mode-mr-or-directapi) 1 to 3 |
+
+**With a `Gslb`, `spec.gslb.strategy: failover` and three or more members, it can take
+longer.** The members take turns then. While the second one is alive and doesn't take
+over, for example because its application is unhealthy too, the third one leads 14 to
+19 minutes after the death of the leader, with `directApi` 10 to 14.
+[`docs/SPEC.md`](docs/SPEC.md#7-failover--failback) has the parts of these times.
 
 The figures are calculated from the default times and from how often Crossplane runs
 the function, about once a minute. They weren't measured on real clusters. They end
 when `status.role` changes. Your compositions follow when they are reconciled the
 next time.
 
-**In the meantime nobody leads**: during the whole failover, and for 1 to 5 minutes
-of the way back. Nothing is deleted then, but nobody changes or repairs the shared
-resources either.
+**In the meantime nobody leads**: during the whole failover, and for 2 to 5 minutes
+of the way back, with `directApi` for at most about 3. Nothing is deleted then, but
+nobody changes or repairs the shared resources either.
 
 Two times in `spec.heartbeat` decide about it. Use the same ones on every control
 plane of the set:
@@ -230,8 +236,10 @@ that observe the others.
 - **`mr`** (default): through the provider, as it read them last.
 - **`directApi`**: the function reads them from the cloud each time it runs. So a
   member sees sooner that a leader has stepped down, for example because its
-  application is unhealthy, or that the preferred leader is back. A heartbeat that
-  is no longer renewed expires no sooner.
+  application is unhealthy, or that the preferred leader is back. That one leads
+  again after 1 to 3 minutes instead of 4 to 6. A heartbeat that is no longer
+  renewed expires no sooner, so a failover to the second member takes as long as
+  with `mr`.
 
 For `directApi` the Pod of the function needs credentials of its own, with read
 access to the heartbeats of the others. Nothing else is needed: the clients for the

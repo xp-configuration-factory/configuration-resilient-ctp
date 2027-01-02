@@ -40,10 +40,11 @@ spec:
     # configuration-resilient-ctp
     Elects one leader among several control planes that hold the same resources.
     When the leader fails, another control plane takes over, by default 4 to 8
-    minutes later, and when the first one comes back, it leads again. The package
-    only decides: the role is in status.role of the ResilientControlPlane. A
-    composition follows it with the function
-    xpkg.upbound.io/upbound/function-management-policies in its pipeline.
+    minutes later, and when the first one comes back, it leads again. With k8gb and
+    the strategy failover, a third member needs 14 to 19 minutes while the second
+    one is alive and doesn't take over. The package only decides: the role is in
+    status.role of the ResilientControlPlane. A composition follows it with the
+    function xpkg.upbound.io/upbound/function-management-policies in its pipeline.
 
     Prerequisites on every control plane of the set:
     - Crossplane v2.0.3 or later.

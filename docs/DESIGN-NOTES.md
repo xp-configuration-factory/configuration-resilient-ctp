@@ -181,11 +181,19 @@ management leaders.
   `heartbeat.read: directApi` that is how such a region looks. If either of them
   held this CP back, no failover could complete in exactly the cases it is for.
   The `leader` in a heartbeat still does, as it is the tie-breaker when only the
-  health checks between the geos are cut off.
+  health checks between the geos are cut off. With three or more members the
+  exception holds for several at once, as k8gb then sends the traffic to all other
+  healthy geos. So they **take turns**: from the third on, a member lets those
+  between the first and itself go first, unless they are dead, and announces its
+  takeover before it leads.
 - A peer with a **lower priority** holds a CP back only while it is alive as
   `leader`: it has to step down first. One that can't be read doesn't.
-- **Waiting** covers the time until the heartbeats have been read: the hysteresis
-  before a takeover, and a round of reading before the first member leads.
+- **Waiting** covers the time until the members have seen each other's heartbeats:
+  the hysteresis before a takeover, and an announcement before the preferred member
+  leads, on its return as in a new set. A member that announces itself says `leader`
+  in its heartbeat, while its `status.role` is still `standby`. The others see that
+  and don't take over, and an interim leader steps down. [`SPEC.md`](./SPEC.md) §7
+  has the rules and the times.
 
 In `roundRobin`/`geoip` GSLB gives no exclusivity (all healthy geos are
 "active"), so there the exception doesn't apply, and leadership rests
