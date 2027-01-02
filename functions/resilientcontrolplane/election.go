@@ -57,6 +57,8 @@ func (d decision) heartbeatRole() string {
 //     others again, unless it leads already. What it knows of them can be from
 //     before it was away.
 //
+// All but the handoff start anew when the member was away before they were over.
+//
 // A network partition can still make two leaders if a heartbeat takes longer to
 // be seen than the hysteresis lasts.
 func decide(p *parameters, signal gslbSignal, own peer, peers []peer, prior priorStatus, now time.Time) decision {
@@ -164,11 +166,11 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, 
 	if leadsStill(p, own, higher, prior, now, window) {
 		return wait{}
 	}
+	since := waitsSince(p, prior, epoch, window)
 	if len(higher) == 0 {
-		return waitToRead(p, lower, prior, epoch, window)
+		return waitToRead(p, lower, prior, epoch, since)
 	}
-	since := prior.promotionCandidateSince
-	if since <= 0 {
+	if since == 0 {
 		return wait{reason: "promotion candidate; starting hysteresis", candidateSince: epoch}
 	}
 	var first []string
@@ -181,7 +183,7 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, 
 	case elapsed >= turn && len(first) == 0:
 		return wait{}
 	case elapsed >= turn:
-		return announce(p, first, prior, epoch, window)
+		return announce(p, first, prior, epoch)
 	case len(first) > 0:
 		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds, as %s can take over first", elapsed, turn, pythonList(first)), candidateSince: since}
 	default:
@@ -211,9 +213,9 @@ func goFirst(p *parameters, higher []peer) []string {
 // untilSeen, and doesn't take over from then on. If it did before, this member sees
 // it within untilSeen after that, and becomes a standby. If its heartbeat can't be
 // read, it has stepped down by then: it doesn't lead beside a leader.
-func announce(p *parameters, first []string, prior priorStatus, epoch, hysteresis int) wait {
+func announce(p *parameters, first []string, prior priorStatus, epoch int) wait {
 	w := wait{candidateSince: prior.promotionCandidateSince, announcedSince: prior.takeoverAnnouncedSince}
-	if w.announcedSince <= 0 || wasAway(p, prior, epoch, hysteresis) {
+	if w.announcedSince <= 0 {
 		w.announcedSince = epoch
 	}
 	elapsed, announcement := epoch-w.announcedSince, p.heartbeat.untilSeen()+max(p.heartbeat.untilSeen(), usualDelay)
@@ -256,10 +258,25 @@ func (h heartbeatParameters) untilRead() int {
 // about once a minute, and one run may fail.
 const usualDelay = 120
 
+// waitsSince is since when this member has been waiting to lead at epoch, the time
+// of this run, or 0 if its wait starts now. One from before it was away doesn't
+// count: what it knows of the others is from then too.
+//
+// It was away if its last run is longer ago than a member with a higher number
+// needs to take over from it. One with a lower number can be back sooner, but a
+// shorter limit isn't possible: where Crossplane runs the function more seldom
+// than that, the wait would never end.
+func waitsSince(p *parameters, prior priorStatus, epoch, hysteresis int) int {
+	if epoch-prior.selfHeartbeatEpoch > max(p.heartbeat.freshnessTTL, usualDelay)+hysteresis {
+		return 0
+	}
+	return max(prior.promotionCandidateSince, 0)
+}
+
 // waitToRead is what a member without one above it waits for at epoch, the time
 // of this run: until the provider can have read every other member again. Only a
-// member that leads and wasn't away doesn't wait.
-func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresis int) wait {
+// member that leads and wasn't away doesn't wait. since is what waitsSince says.
+func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, since int) wait {
 	if len(lower) == 0 || p.heartbeat.direct { // there is none to read, or this run has read them
 		return wait{}
 	}
@@ -268,8 +285,7 @@ func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresi
 	if prior.role == roleLeader && epoch-prior.selfHeartbeatEpoch <= p.heartbeat.writeThrottle+usualDelay {
 		return wait{}
 	}
-	since := prior.promotionCandidateSince
-	if since <= 0 || wasAway(p, prior, epoch, hysteresis) {
+	if since == 0 {
 		since = epoch
 	}
 	round := p.heartbeat.untilRead()
@@ -290,14 +306,6 @@ func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, hysteresi
 			pythonList(maybeLeading), limit), candidateSince: since}
 	}
 	return wait{}
-}
-
-// wasAway says whether a wait is from before this member was away, and doesn't
-// count. The limit is the time in which another one can take over, and not a
-// shorter one: where Crossplane runs the function more seldom than that, the wait
-// would never end.
-func wasAway(p *parameters, prior priorStatus, epoch, hysteresis int) bool {
-	return epoch-prior.selfHeartbeatEpoch > max(p.heartbeat.freshnessTTL, usualDelay)+hysteresis
 }
 
 // leadsStill says whether this member has led without a break up to now. That its

@@ -313,13 +313,19 @@ func TestThirdMemberLetsOthersGoFirst(t *testing.T) {
 		},
 		"AnnouncementIsOver":                {peers: []peer{gone, alive("b", 2, roleStandby)}, prior: announcedFor(240), want: takesOver},
 		"AnnouncementIsOverWithADirectRead": {direct: true, peers: []peer{gone, alive("b", 2, roleStandby)}, prior: announcedFor(150), want: takesOver},
-		// The others no longer saw it, so they can have taken over.
+		// It was away before its turn came, or while it announced its takeover. The
+		// others can have recovered or taken over since, so it lets them go first again.
+		"TurnIsInterrupted": {
+			peers: []peer{gone, alive("b", 2, roleStandby)},
+			prior: priorStatus{role: roleStandby, selfHeartbeatEpoch: now - 361, promotionCandidateSince: now - 539},
+			want:  decision{role: roleStandby, reason: "promotion candidate; starting hysteresis", candidateSince: now},
+		},
 		"AnnouncementIsInterrupted": {
 			peers: []peer{gone, alive("b", 2, roleStandby)},
 			prior: priorStatus{
 				role: roleStandby, selfHeartbeatEpoch: now - 361, promotionCandidateSince: now - 2000, takeoverAnnouncedSince: now - 361,
 			},
-			want: announces("['b'] didn't take over; announcing that this member does: 0s/240s", 2000, 0),
+			want: decision{role: roleStandby, reason: "promotion candidate; starting hysteresis", candidateSince: now},
 		},
 		"SecondLeads": {
 			peers: []peer{gone, alive("b", 2, roleLeader)}, prior: announcedFor(239),

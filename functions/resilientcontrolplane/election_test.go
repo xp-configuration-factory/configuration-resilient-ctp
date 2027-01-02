@@ -43,7 +43,7 @@ func TestDecide(t *testing.T) {
 		ill     = gslbSignal{found: true, active: true}
 
 		// A candidate whose hysteresis, 3 x 60 seconds, is over.
-		waited = priorStatus{role: roleStandby, promotionCandidateSince: now - 180}
+		waited = priorStatus{role: roleStandby, promotionCandidateSince: now - 180, selfHeartbeatEpoch: now - 60}
 
 		// What a member without a higher one above it waits for at first.
 		startsToRead = decision{role: roleStandby, candidateSince: now,
@@ -216,12 +216,19 @@ func TestDecide(t *testing.T) {
 		},
 		"HysteresisGoesOn": {
 			signal: noGslb, peers: []peer{dead("a", 1, roleLeader)},
-			prior: priorStatus{role: roleStandby, promotionCandidateSince: now - 179},
+			prior: priorStatus{role: roleStandby, promotionCandidateSince: now - 179, selfHeartbeatEpoch: now - 60},
 			want:  decision{role: roleStandby, reason: "hysteresis 179s/180s", candidateSince: now - 179},
 		},
 		"HysteresisIsOver": {
 			signal: noGslb, peers: []peer{dead("a", 1, roleLeader)}, prior: waited,
 			want: decision{role: roleLeader, reason: reasonLeads, handoffTime: justNow},
+		},
+		// It was away before the hysteresis was over. What it knows of the other one
+		// is from before that.
+		"HysteresisIsInterrupted": {
+			signal: noGslb, peers: []peer{aged(dead("a", 1, roleLeader), 3700)},
+			prior: priorStatus{role: roleStandby, promotionCandidateSince: now - 3660, selfHeartbeatEpoch: now - 3600},
+			want:  decision{role: roleStandby, reason: "promotion candidate; starting hysteresis", candidateSince: now},
 		},
 
 		// A leader with a dead higher priority
@@ -385,29 +392,112 @@ func TestFirstLeadsAfterTheWait(t *testing.T) {
 	}
 }
 
+// A hysteresis without a break lasts as long as the times say, and ends with the
+// first run after that, however seldom Crossplane runs the function.
+func TestTakesOverAfterTheHysteresis(t *testing.T) {
+	for _, tc := range []struct {
+		times          setTimes
+		interval, want int // in seconds
+	}{
+		{setTimes{180, 60, 3}, 1, 180},
+		{setTimes{180, 60, 3}, 66, 198},
+		{setTimes{180, 60, 3}, 300, 300},
+		{setTimes{30, 10, 1}, 1, 10}, // the smallest times that the XRD accepts
+		{setTimes{30, 10, 1}, 66, 66},
+		{setTimes{30, 10, 1}, 120, 120},
+		{setTimes{900, 600, 2}, 66, 1254}, // its heartbeat gets older than 10 minutes
+	} {
+		t.Run(fmt.Sprintf("%+v", tc), func(t *testing.T) {
+			p := tc.times.member("b", 2)
+			var prior priorStatus
+			var tags map[string]string // its heartbeat in the cloud
+			for after := 0; after <= tc.want; after += tc.interval {
+				clock := at(now + after)
+				d := decide(p, gslbSignal{healthy: true, active: true}, peerOf(p.identity, tags, p.heartbeat, clock),
+					[]peer{dead("a", 1, roleLeader)}, prior, clock)
+				if (d.role == roleLeader) != (after >= tc.want) {
+					t.Fatalf("after %d seconds: %s (%s), want it to lead after %d", after, d.role, d.reason, tc.want)
+				}
+				epoch := heartbeatEpoch(tags, p.heartbeat, d.role, clock)
+				tags = heartbeatOf(epoch, d.role)
+				prior = priorStatus{role: d.role, selfHeartbeatEpoch: epoch, promotionCandidateSince: d.candidateSince}
+			}
+		})
+	}
+}
+
+// Both waits, the hysteresis and the reading, count up to the same time since the
+// member's last run, and start anew after it.
+func TestHowLongAWaitCounts(t *testing.T) {
+	cases := map[string]struct {
+		times setTimes
+		want  int // the age in seconds up to which it counts
+	}{
+		"Defaults":       {setTimes{180, 60, 3}, 360},
+		"LongHysteresis": {setTimes{180, 60, 5}, 480},
+		"LongTTL":        {setTimes{600, 60, 1}, 660},
+		"Shortest":       {setTimes{30, 10, 1}, 130},
+	}
+	for name, tc := range cases {
+		for _, set := range []struct {
+			me    *parameters
+			other peer
+		}{
+			{tc.times.member("a", 1), dead("b", 2, roleStandby)},
+			{tc.times.member("b", 2), dead("a", 1, roleLeader)},
+		} {
+			t.Run(name+"/"+set.me.identity.id, func(t *testing.T) {
+				prior := priorStatus{role: roleStandby, selfHeartbeatEpoch: now, promotionCandidateSince: now - 5000}
+				for age := range 1000 {
+					d := decide(set.me, gslbSignal{healthy: true, active: true}, peer{}, []peer{set.other}, prior, at(now+age))
+					if leads := d.role == roleLeader; leads != (age <= tc.want) {
+						t.Fatalf("after %d seconds: leader is %t, want it up to %d seconds", age, leads, tc.want)
+					}
+					if since := d.candidateSince; d.role == roleStandby && since != now+age {
+						t.Fatalf("after %d seconds: it waits since %d, want it to start anew", age, since-now)
+					}
+				}
+			})
+		}
+	}
+}
+
 // A member that comes back never leads beside one that has taken over, although
 // it still has what it read before it was away, and although the heartbeat of a
 // living leader can look dead for a moment.
 func TestReturningMemberFindsTheLeader(t *testing.T) {
+	t.Run("FormerLeader", func(t *testing.T) {
+		returningMemberFindsTheLeader(t, "a", 1, member{id: "c", priority: 3}, heartbeatOf(now-3600, roleStandby),
+			priorStatus{role: roleLeader, selfHeartbeatEpoch: now - 3600})
+	})
+	// It was about to take over from the other one, which is back.
+	t.Run("Candidate", func(t *testing.T) {
+		returningMemberFindsTheLeader(t, "b", 2, member{id: "a", priority: 1}, heartbeatOf(now-3900, roleLeader),
+			priorStatus{role: roleStandby, selfHeartbeatEpoch: now - 3600, promotionCandidateSince: now - 3660})
+	})
+}
+
+// returningMemberFindsTheLeader brings back a member that has before, the tags of
+// the leader's heartbeat as it read them last, and returning, its own status.
+func returningMemberFindsTheLeader(t *testing.T, id string, priority int, leader member, before map[string]string, returning priorStatus) {
 	const (
 		runs  = 66  // the longest time between two runs of the function
 		reads = 90  // between two reads of a peer's heartbeat
 		beats = 126 // between two heartbeats of a leader
 		delay = 10  // until one is in the cloud
 	)
-	p := setTimes{180, 60, 3}.member("a", 1)
-	c := member{id: "c", priority: 3}
+	p := setTimes{180, 60, 3}.member(id, priority)
 	for firstRead := 0; firstRead <= reads; firstRead += 2 {
 		for firstBeat := 0; firstBeat < beats; firstBeat += 3 {
 			for firstRun := 0; firstRun < runs; firstRun += 3 {
-				prior := priorStatus{role: roleLeader, selfHeartbeatEpoch: now - 3600}
+				prior := returning
 				for clock := firstRun; clock < 1200; clock += runs {
-					tags := heartbeatOf(now-3600, roleStandby)
+					tags := before
 					if clock >= firstRead {
 						inCloud := clock - (clock-firstRead)%reads - delay
 						tags = heartbeatOf(now+inCloud-(inCloud+2*beats-firstBeat)%beats, roleLeader)
 					}
-					peers := []peer{peerOf(c, tags, p.heartbeat, at(now+clock))}
+					peers := []peer{peerOf(leader, tags, p.heartbeat, at(now+clock))}
 					d := decide(p, gslbSignal{healthy: true, active: true}, peer{}, peers, prior, at(now+clock))
 					if d.role == roleLeader {
 						t.Fatalf("it leads after %d seconds (first read after %d, run after %d, heartbeat after %d)",

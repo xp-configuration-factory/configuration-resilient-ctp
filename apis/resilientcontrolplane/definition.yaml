@@ -648,7 +648,11 @@ spec:
                         stepped down, in periods of
                         heartbeat.writeThrottleSeconds. By default that is 3
                         times 60, so 180 seconds. What lets it take over has to
-                        last the whole time, or the wait starts again.
+                        last the whole time, or the wait starts again. It also
+                        starts again if this member's control plane was away
+                        meanwhile: its own heartbeat is older than this product
+                        plus heartbeat.freshnessTTLSeconds, or plus 120 seconds
+                        if that is longer. By default that is 360 seconds.
 
                         It isn't a wait before failback. The member with the
                         lowest number waits for something else before it starts
@@ -662,9 +666,11 @@ spec:
                         another member says leader, the age of that heartbeat
                         also has to exceed heartbeat.freshnessTTLSeconds by as
                         long. A new set gets its first leader after this wait
-                        too. With heartbeat.read directApi, or without other
-                        members, there is no wait. Nor is there one for a member
-                        that leads already, unless its control plane was away:
+                        too. It starts again after the same time away as the
+                        wait before a takeover. With heartbeat.read directApi,
+                        or without other members, there is no wait. Nor is there
+                        one for a member that leads already, unless its control
+                        plane was away:
                         its own heartbeat is older than this product, than
                         heartbeat.freshnessTTLSeconds and than
                         heartbeat.writeThrottleSeconds plus 120 seconds.

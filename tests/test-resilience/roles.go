@@ -26,9 +26,6 @@ var onlyRecent = object{"freshnessTTLSeconds": 1, "writeThrottleSeconds": 1}
 // shortHysteresis is over after writeThrottleSeconds.
 var shortHysteresis = object{"automatic": true, "hysteresisPeriods": 1}
 
-// candidateSince is the status of a member whose hysteresis is long over.
-var candidateSince = object{"promotionCandidateSince": "1"}
-
 // smallComposite is a composite resource with the fields in spec and no more
 // than the required ones besides. Unlike with composite, k8gb is installed as the
 // API's default says.
@@ -197,7 +194,7 @@ func roleCases() []testCase {
 			name: "failover-promote",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"heartbeat": onlyRecent, "failback": shortHysteresis,
-			}), candidateSince),
+			}), hasWaited()),
 			want:     []object{role(memberB, "leader")},
 			observed: []object{peerObserved(memberA, longAgo, "leader")},
 		},
@@ -400,7 +397,7 @@ func roleCases() []testCase {
 			name: "promote-past-stepped-down-higher-peer",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"heartbeat": object{"freshnessTTLSeconds": 999999999, "writeThrottleSeconds": 1}, "failback": shortHysteresis,
-			}), candidateSince),
+			}), hasWaited()),
 			want:     []object{role(memberB, "leader")},
 			observed: []object{peerObserved(memberA, longAgo, "standby")},
 		}, servingGeo()),
@@ -429,7 +426,7 @@ func roleCases() []testCase {
 			name: "hold-standby-when-higher-peer-still-leader",
 			xr: withStatus(smallComposite(memberB, []member{memberA, memberB}, object{
 				"heartbeat": object{"freshnessTTLSeconds": 999999999, "writeThrottleSeconds": 1}, "failback": shortHysteresis,
-			}), candidateSince),
+			}), hasWaited()),
 			want:     []object{role(memberB, "standby")},
 			observed: []object{peerObserved(memberA, longAgo, "leader")},
 		}, servingGeo()),
@@ -452,7 +449,7 @@ func roleCases() []testCase {
 				"gslb":      gslbOn("roundRobin"),
 				"heartbeat": object{"freshnessTTLSeconds": 999999999, "writeThrottleSeconds": 1},
 				"failback":  shortHysteresis,
-			}), candidateSince),
+			}), hasWaited()),
 			want:     []object{role(memberB, "standby")},
 			observed: []object{peerObserved(memberA, longAgo, "standby")},
 		}, servingGeo()),
@@ -468,7 +465,7 @@ func roleCases() []testCase {
 		// The highest priority leads.
 		behindUserGslb(testCase{
 			name: "active-active-roundrobin-highest-priority-leads",
-			xr:   withStatus(smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}), hasRead()),
+			xr:   withStatus(smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}), hasWaited()),
 			want: []object{role(memberA, "leader")},
 		}, oneOfThreeGeos("1.1.1.1")),
 

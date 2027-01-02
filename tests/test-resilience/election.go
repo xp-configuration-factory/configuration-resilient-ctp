@@ -109,7 +109,9 @@ func electionCases() []testCase {
 		// The peer with the higher priority is dead and the hysteresis is over.
 		{
 			name: "standby-takes-over", me: second, members: []member{first, second},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1", "lastHandoffTime": handoff},
+			prior: object{
+				"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "1", "lastHandoffTime": handoff,
+			},
 			observed: []object{observedHeartbeat(first, longAgo, "leader")},
 			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}}, handoff: newTime},
 		},
@@ -238,7 +240,7 @@ func electionCases() []testCase {
 		// The time is over, and the other one leads.
 		{
 			name: "returning-first-member-finds-a-leader", me: first, members: []member{first, second},
-			prior:    hasRead(),
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(second, farFuture, "leader")},
 			want: status{
 				role: "standby", reason: "waiting for lower-priority leader(s) ['cp-b'] to release (two-phase handoff)",
@@ -359,7 +361,7 @@ func electionCases() []testCase {
 		},
 		{
 			name: "gslb-of-k8gb-io-makes-the-active-geo-lead", me: second, members: []member{first, second},
-			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:   hasWaited(),
 			cluster: k8gbWithBothGroups(otherGslb("blog", unhealthy), inK8gbIO(userGslb("shop", hostname, serving()))),
 			want:    status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
 		},
@@ -414,7 +416,7 @@ func electionCases() []testCase {
 		// the peer doesn't serve, and it no longer holds this member.
 		{
 			name: "unreadable-higher-peer-yields-to-the-active-geo", me: second, members: []member{first, second},
-			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:   hasWaited(),
 			cluster: userGslbs(serving()),
 			want:    status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
 		},
@@ -424,14 +426,14 @@ func electionCases() []testCase {
 		{
 			name: "unreadable-higher-peer-holds-with-round-robin", me: second, members: []member{first, second},
 			spec:    object{"gslb": object{"strategy": "roundRobin"}},
-			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:   hasWaited(),
 			cluster: userGslbs(serving()),
 			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
 		{
 			name: "unreadable-higher-peer-holds-with-geoip", me: second, members: []member{first, second},
 			spec:    object{"gslb": object{"strategy": "geoip"}},
-			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:   hasWaited(),
 			cluster: userGslbs(serving()),
 			want:    status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
@@ -451,21 +453,21 @@ func electionCases() []testCase {
 		// member.
 		{
 			name: "higher-peer-without-a-number-for-its-time-holds", me: second, members: []member{first, second},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, "yesterday", "leader")},
 			want:     status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
 		{
 			name: "higher-peer-with-an-empty-time-holds-with-round-robin", me: second, members: []member{first, second},
 			spec:     object{"gslb": object{"strategy": "roundRobin"}},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, "", "leader")},
 			cluster:  userGslbs(serving()),
 			want:     status{role: "standby", reason: firstUnreadable, peers: []peer{{first, unreadable}}},
 		},
 		{
 			name: "higher-peer-without-a-number-for-its-time-yields-to-the-active-geo", me: second, members: []member{first, second},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, "yesterday", "leader")},
 			cluster:  userGslbs(serving()),
 			want:     status{role: "leader", reason: leads, peers: []peer{{first, unreadable}}, handoff: newTime},
@@ -487,7 +489,9 @@ func electionCases() []testCase {
 			spec: object{
 				"heartbeat": object{"writeThrottleSeconds": 500000000}, "failback": object{"hysteresisPeriods": 2},
 			},
-			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			prior: object{
+				"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": strconv.Itoa(longAgo),
+			},
 			observed: []object{observedHeartbeat(first, longAgo, "leader")},
 			want: status{
 				role: "standby", reason: matching("^hysteresis [0-9]+s/1000000000s$"),
@@ -498,7 +502,9 @@ func electionCases() []testCase {
 		// Without the two fields it is 3 x 60 seconds.
 		{
 			name: "hysteresis-goes-on-with-the-default-times", me: second, members: []member{first, second},
-			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(farFuture)},
+			prior: object{
+				"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": strconv.Itoa(farFuture),
+			},
 			observed: []object{observedHeartbeat(first, longAgo, "leader")},
 			want: status{
 				role: "standby", reason: matching("^hysteresis -[0-9]+s/180s$"),
@@ -506,10 +512,25 @@ func electionCases() []testCase {
 			},
 		},
 
+		// Its control plane was away in the meantime, and the peer may have come back:
+		// the hysteresis starts anew.
+		{
+			name: "hysteresis-starts-anew", me: second, members: []member{first, second},
+			prior: object{
+				"role": "standby", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": strconv.Itoa(longAgo),
+			},
+			observed: []object{observedHeartbeat(first, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: startsHysteresis, candidateSince: newEpochString, peers: []peer{{first, dead}},
+			},
+		},
+
 		// The peer is back: the hysteresis is over, and the next one starts anew.
 		{
 			name: "hysteresis-ends-when-the-peer-is-back", me: second, members: []member{first, second},
-			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			prior: object{
+				"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": strconv.Itoa(longAgo),
+			},
 			observed: []object{observedHeartbeat(first, farFuture, "standby")},
 			want: status{
 				role: "standby", reason: "higher-priority peer(s) alive: ['cp-a']", peers: []peer{{first, aliveFromTheFuture}},
@@ -524,7 +545,7 @@ func electionCases() []testCase {
 		// The second one takes over, as in a set of two.
 		{
 			name: "second-of-three-takes-over", me: second, members: []member{first, second, third},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(third, farFuture, "standby")},
 			cluster:  userGslbs(serving()),
 			want: status{
@@ -539,7 +560,7 @@ func electionCases() []testCase {
 			spec: object{
 				"heartbeat": object{"writeThrottleSeconds": 500000000}, "failback": object{"hysteresisPeriods": 2},
 			},
-			prior:    object{"role": "standby", "promotionCandidateSince": strconv.Itoa(longAgo)},
+			prior:    object{"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": strconv.Itoa(longAgo)},
 			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "standby")},
 			cluster:  userGslbs(serving()),
 			want: status{
@@ -552,7 +573,7 @@ func electionCases() []testCase {
 		// that it does, and is a standby until the others have seen that.
 		{
 			name: "third-of-three-announces-its-takeover", me: third, members: []member{first, second, third},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, farFuture, "standby")},
 			cluster:  userGslbs(serving()),
 			want: status{
@@ -562,7 +583,7 @@ func electionCases() []testCase {
 		},
 		{
 			name: "third-of-three-announces-past-unreadable-peers", me: third, members: []member{first, second, third},
-			prior:   object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:   hasWaited(),
 			cluster: userGslbs(serving()),
 			want: status{
 				role: "standby", reason: announces, candidateSince: "1", announcedSince: newEpochString,
@@ -598,7 +619,7 @@ func electionCases() []testCase {
 		// The second one sees the announcement and doesn't take over beside it.
 		{
 			name: "second-of-three-sees-the-third-announce", me: second, members: []member{first, second, third},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(third, farFuture, "leader")},
 			cluster:  userGslbs(serving()),
 			want: status{
@@ -610,7 +631,7 @@ func electionCases() []testCase {
 		// A second one that is dead doesn't go first.
 		{
 			name: "third-of-three-does-not-wait-for-a-dead-second", me: third, members: []member{first, second, third},
-			prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+			prior:    hasWaited(),
 			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedHeartbeat(second, longAgo, "standby")},
 			cluster:  userGslbs(serving()),
 			want:     status{role: "leader", reason: leads, peers: []peer{{first, dead}, {second, dead}}, handoff: newTime},
@@ -637,7 +658,7 @@ func electionCases() []testCase {
 		// that can't be read.
 		{
 			name: "returning-member-waits-for-nobody-else", me: first, members: []member{first, second, third, fourth},
-			prior: hasRead(),
+			prior: hasWaited(),
 			observed: []object{
 				observedHeartbeat(second, longAgo, "leader"), observedHeartbeat(third, farFuture, "standby"),
 			},

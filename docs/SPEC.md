@@ -187,8 +187,9 @@ couldn't lead when a standby is gone.
 - **A leader that is cut off from the clouds.** Its heartbeat expires and another member takes over,
   but it can't read that, and its status goes on saying `leader`. When the connection is back, both
   lead until they have read each other's heartbeats.
-- **A control plane that was away while it waited to take over.** It can lead in its first run after
-  that, on what it had read before.
+- **A control plane that was away for a few minutes while it waited to take over.** It can lead in
+  its first run after that, on what it had read before. Once it was away for longer, it waits anew
+  (§7).
 - **Times that are too short**, see `freshnessTTLSeconds` and `hysteresisPeriods` in the API.
 
 ### 6.1 What the strategy changes
@@ -209,7 +210,10 @@ several geos serve traffic. See [`DESIGN-NOTES.md`](./DESIGN-NOTES.md) §6.
 **Failover.** The leader dies and its heartbeat expires, or its geo is unhealthy and it steps down,
 which its heartbeat says at once. The next member becomes a candidate and waits for
 `failback.hysteresisPeriods` × `heartbeat.writeThrottleSeconds`, 180 seconds by default. If the
-first one comes back in that time, the wait ends, and starts from the beginning the next time.
+first one comes back in that time, the wait ends, and starts from the beginning the next time. It
+also starts from the beginning if the waiting control plane was away meanwhile, so that its own
+heartbeat is older than `freshnessTTLSeconds` (at least 120) plus this wait, 360 seconds by default.
+The same limit holds for the longer wait of a third member, below.
 
 **With `gslb.strategy: failover` and three or more members** the second member takes over as above.
 Its heartbeat says only `standby` until then, and not whether its own geo is healthy. So the third

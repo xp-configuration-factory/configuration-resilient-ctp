@@ -88,7 +88,7 @@ func failoverCase(name string, strategy any) testCase {
 		name:     name,
 		xr:       xr,
 		want:     want,
-		prior:    object{"role": "standby", "promotionCandidateSince": "1"},
+		prior:    hasWaited(),
 		observed: []object{observedRelease(operatorName, true), observedOwnGslb(serving())},
 	}
 }
