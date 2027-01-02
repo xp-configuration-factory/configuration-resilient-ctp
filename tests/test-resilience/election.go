@@ -66,7 +66,7 @@ func electionCases() []testCase {
 		handoff          = "2020-02-03T04:05:06Z"
 		firstUnreadable  = "higher-priority peer(s) unreadable, holding standby (fail-safe): ['cp-a']"
 		startsHysteresis = "promotion candidate; starting hysteresis"
-		startsToRead     = "waiting to read the other members' heartbeats again: 0s/90s"
+		startsToReturn   = "announcing to the other members that this member takes over: 0s/240s"
 		announces        = "['cp-b'] didn't take over; announcing that this member does: 0s/240s"
 	)
 
@@ -187,65 +187,78 @@ func electionCases() []testCase {
 			},
 		},
 
-		// --- The member with the lowest number reads the others first ---------
+		// --- The member with the lowest number announces that it leads ---------
 
-		// In a new set it knows nothing of them yet.
+		// In a new set it knows nothing of the others yet.
 		{
-			name: "first-reconcile-reads-the-peers", me: first, members: []member{first, second},
+			name: "first-reconcile-announces-to-lead", me: first, members: []member{first, second},
 			want: status{
-				role: "standby", reason: startsToRead, candidateSince: newEpochString, peers: []peer{{second, unreadable}},
+				role: "standby", reason: startsToReturn, candidateSince: newEpochString, announcedSince: newEpochString,
+				peers: []peer{{second, unreadable}},
 			},
 		},
 
 		// It was the leader, and then its control plane was away. What it has of the
 		// other one is as old as its own heartbeat, so that one may lead by now.
 		{
-			name: "returning-first-member-reads-the-peers", me: first, members: []member{first, second},
+			name: "returning-first-member-announces-to-lead", me: first, members: []member{first, second},
 			prior: object{
 				"role": "leader", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
 			},
 			observed: []object{observedHeartbeat(second, longAgo, "standby"), observedOwnHeartbeat(first, longAgo, "leader")},
 			want: status{
-				role: "standby", reason: startsToRead,
-				candidateSince: newEpochString, peers: []peer{{second, dead}}, handoff: newTime,
+				role: "standby", reason: startsToReturn,
+				candidateSince: newEpochString, announcedSince: newEpochString, peers: []peer{{second, dead}}, handoff: newTime,
 			},
 		},
 
 		// The time is longer where the provider reads the peers more seldom.
 		{
-			name: "reading-the-peers-goes-on", me: first, members: []member{first, second},
+			name: "returning-first-member-goes-on-announcing", me: first, members: []member{first, second},
 			spec: object{"heartbeat": object{"freshnessTTLSeconds": 1860}},
 			prior: object{
-				"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": strconv.Itoa(farFuture),
+				"role": "standby", "selfHeartbeatEpoch": farFuture,
+				"promotionCandidateSince": strconv.Itoa(farFuture), "takeoverAnnouncedSince": strconv.Itoa(farFuture),
 			},
 			observed: []object{observedHeartbeat(second, longAgo, "standby")},
 			want: status{
-				role: "standby", reason: matching("^waiting to read the other members. heartbeats again: -[0-9]+s/210s$"),
-				candidateSince: strconv.Itoa(farFuture), peers: []peer{{second, dead}},
+				role: "standby", reason: matching("^announcing to the other members that this member takes over: -[0-9]+s/480s$"),
+				candidateSince: strconv.Itoa(farFuture), announcedSince: strconv.Itoa(farFuture), peers: []peer{{second, dead}},
 			},
 		},
 
 		// It was away again in the meantime: the time starts anew.
 		{
-			name: "reading-the-peers-starts-anew", me: first, members: []member{first, second},
+			name: "returning-first-member-starts-anew", me: first, members: []member{first, second},
 			prior: object{
-				"role": "standby", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": strconv.Itoa(longAgo),
+				"role": "standby", "selfHeartbeatEpoch": longAgo,
+				"promotionCandidateSince": strconv.Itoa(longAgo), "takeoverAnnouncedSince": strconv.Itoa(longAgo),
 			},
 			observed: []object{observedHeartbeat(second, longAgo, "standby")},
 			want: status{
-				role: "standby", reason: startsToRead, candidateSince: newEpochString, peers: []peer{{second, dead}},
+				role: "standby", reason: startsToReturn, candidateSince: newEpochString, announcedSince: newEpochString,
+				peers: []peer{{second, dead}},
 			},
 		},
 
-		// The time is over, and the other one leads.
+		// The time is over, and the other one leads. The announcement goes on until it
+		// has stepped down.
 		{
 			name: "returning-first-member-finds-a-leader", me: first, members: []member{first, second},
-			prior:    hasWaited(),
+			prior:    announced(),
 			observed: []object{observedHeartbeat(second, farFuture, "leader")},
 			want: status{
 				role: "standby", reason: "waiting for lower-priority leader(s) ['cp-b'] to release (two-phase handoff)",
-				peers: []peer{{second, aliveFromTheFuture}},
+				announcedSince: "1", peers: []peer{{second, aliveFromTheFuture}},
 			},
+		},
+
+		// It has: that was part of the announcement.
+		{
+			name: "returning-first-member-leads-after-the-interim-leader", me: first, members: []member{first, second},
+			prior:    object{"role": "standby", "selfHeartbeatEpoch": farFuture, "takeoverAnnouncedSince": "1"},
+			observed: []object{observedHeartbeat(second, farFuture, "standby")},
+			want:     status{role: "leader", reason: leads, peers: []peer{{second, aliveFromTheFuture}}, handoff: newTime},
 		},
 
 		// A leader that wasn't away doesn't wait, whatever it knows of the others.
@@ -260,14 +273,25 @@ func electionCases() []testCase {
 			},
 		},
 
-		// With directApi the function has just tried to read the others.
+		// With directApi the function has just tried to read the others. But what one
+		// of them has decided at the same time isn't in its cloud yet. One that can't
+		// be read gets the time to step down.
 		{
-			name: "returning-first-member-with-direct-read-leads", me: first, members: []member{first, second},
+			name: "returning-first-member-with-direct-read-announces-to-lead", me: first, members: []member{first, second},
 			spec: object{"heartbeat": object{"read": "directApi", "readTimeoutSeconds": 1}},
 			prior: object{
 				"role": "standby", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
 			},
-			want: status{role: "leader", reason: leads, peers: []peer{{second, unreadable}}, handoff: newTime},
+			want: status{
+				role: "standby", reason: "announcing to the other members that this member takes over: 0s/150s",
+				candidateSince: newEpochString, announcedSince: newEpochString, peers: []peer{{second, unreadable}}, handoff: handoff,
+			},
+		},
+		{
+			name: "returning-first-member-with-direct-read-leads", me: first, members: []member{first, second},
+			spec:  object{"heartbeat": object{"read": "directApi", "readTimeoutSeconds": 1}},
+			prior: announced(),
+			want:  status{role: "leader", reason: leads, peers: []peer{{second, unreadable}}, handoff: newTime},
 		},
 
 		// --- k8gb's verdict on this geo ---------------------------------------
@@ -640,7 +664,7 @@ func electionCases() []testCase {
 		// --- Several peers ----------------------------------------------------
 
 		// A member with a higher priority that comes back waits for the interim
-		// leaders.
+		// leaders. They step down when they see its announcement.
 		{
 			name: "returning-member-waits-for-lower-leaders", me: first, members: []member{third, first, second},
 			spec:  object{"heartbeat": alwaysFresh},
@@ -650,15 +674,15 @@ func electionCases() []testCase {
 			},
 			want: status{
 				role: "standby", reason: "waiting for lower-priority leader(s) ['cp-c', 'cp-b'] to release (two-phase handoff)",
-				peers: []peer{{third, alive}, {second, alive}},
+				announcedSince: newEpochString, peers: []peer{{third, alive}, {second, alive}},
 			},
 		},
 
-		// Once it has read them, it doesn't wait for a dead leader, a standby or one
+		// After the announcement it doesn't wait for a dead leader, a standby or one
 		// that can't be read.
 		{
 			name: "returning-member-waits-for-nobody-else", me: first, members: []member{first, second, third, fourth},
-			prior: hasWaited(),
+			prior: announced(),
 			observed: []object{
 				observedHeartbeat(second, longAgo, "leader"), observedHeartbeat(third, farFuture, "standby"),
 			},

@@ -11,14 +11,15 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-// A simulation runs the election of a set under gslb.strategy failover second by
-// second, with what is between its members: the time until a heartbeat is in the
-// cloud and until the provider of another member reads it, and until k8gb has
-// noticed that a geo is down. The first member is the preferred one.
+// A simulation runs the election of a set second by second, with what is between
+// its members: the time until a heartbeat is in the cloud and until the provider
+// of another member reads it, and until k8gb has noticed that a geo is down. The
+// first member is the preferred one.
 type simulation struct {
-	times  setTimes
-	direct bool // heartbeat.read: directApi
-	geos   []geo
+	times    setTimes
+	direct   bool   // heartbeat.read: directApi
+	strategy string // gslb.strategy
+	geos     []geo
 }
 
 // A geo is a member with its application. The times are seconds of the
@@ -66,7 +67,7 @@ func (s simulation) run(r *rand.Rand, seconds int) ([]change, error) {
 	set := make([]*state, len(s.geos))
 	for i := range set {
 		p := s.times.member(string(rune('a'+i)), i+1)
-		p.gslb.strategy, p.heartbeat.direct = strategyFailover, s.direct
+		p.gslb.strategy, p.heartbeat.direct = s.strategy, s.direct
 		set[i] = &state{
 			parameters: p, nextRun: between(0, 66), lag: between(0, 60),
 			seen: make([]map[string]string, len(s.geos)), nextRead: make([]int, len(s.geos)),
@@ -118,10 +119,11 @@ func (s simulation) run(r *rand.Rand, seconds int) ([]change, error) {
 				}
 				peers = append(peers, peerOf(other.parameters.identity, tags, h, clock))
 			}
-			// k8gb answers with the preferred geo while that is healthy, and with
-			// all healthy ones otherwise.
+			// Under failover k8gb answers with the preferred geo while that is
+			// healthy, and with all healthy ones otherwise.
 			healthy := s.geos[i].healthy(t)
-			signal := gslbSignal{found: true, healthy: healthy, active: healthy && (i == 0 || !s.geos[0].healthy(t-me.lag))}
+			active := healthy && (s.strategy != strategyFailover || i == 0 || !s.geos[0].healthy(t-me.lag))
+			signal := gslbSignal{found: true, healthy: healthy, active: active}
 
 			var own map[string]string
 			if len(me.cloud) > 0 {
@@ -154,6 +156,67 @@ func (s simulation) run(r *rand.Rand, seconds int) ([]change, error) {
 		}
 	}
 	return changes, nil
+}
+
+// The preferred member fails and comes back at random times, also in the very moment
+// in which the next one takes over. That one's heartbeat doesn't show it yet, and
+// neither does its k8gb know that the preferred geo is back.
+func TestFailbackWhileAnotherTakesOver(t *testing.T) {
+	const seconds, samples = 12000, 400
+	// It is there for long enough each time to become leader: a member that is away
+	// again before that isn't what this is about.
+	outages := func(r *rand.Rand) []span {
+		var spans []span
+		for from := 900 + r.IntN(600); from < seconds-1500; {
+			to := from + 30 + r.IntN(770)
+			spans = append(spans, span{from, to})
+			from = to + 700 + r.IntN(900)
+		}
+		return spans
+	}
+	cases := map[string]struct {
+		strategy string
+		geos     func(outages []span) []geo
+	}{
+		"Unhealthy": {strategyFailover, func(o []span) []geo { return []geo{{ill: o}, {}} }},
+		"Down":      {strategyFailover, func(o []span) []geo { return []geo{{down: o}, {}} }},
+		// The heartbeats alone decide.
+		"DownWithRoundRobin": {"roundRobin", func(o []span) []geo { return []geo{{down: o}, {}} }},
+		// Nothing tells the preferred member that the other one leads.
+		"DownWhileTheOtherCannotBeRead": {strategyFailover, func(o []span) []geo {
+			return []geo{{down: o}, {hidden: []span{{0, forever}}}}
+		}},
+	}
+	for name, tc := range cases {
+		for _, direct := range []bool{false, true} {
+			for _, times := range []setTimes{{180, 60, 3}, {300, 60, 3}} {
+				t.Run(fmt.Sprintf("%s/direct=%t/%+v", name, direct, times), func(t *testing.T) {
+					t.Parallel()
+					r := rand.New(rand.NewPCG(3, 4)) // the same in every run of the test
+					failed, longest := 0, 0
+					for range samples {
+						spans := outages(r)
+						changes, err := simulation{times, direct, tc.strategy, tc.geos(spans)}.run(r, seconds)
+						if err != nil {
+							t.Log(err)
+							failed++
+							continue
+						}
+						// After the last outage the preferred one leads again, and stays it.
+						last := changes[len(changes)-1]
+						if last.member != 0 || !last.leads {
+							t.Fatalf("the preferred member doesn't lead in the end: %v", changes)
+						}
+						longest = max(longest, last.at-spans[len(spans)-1].to)
+					}
+					if failed > 0 {
+						t.Fatalf("two leaders in %d of %d cases", failed, samples)
+					}
+					t.Logf("the preferred member leads at most %d seconds after it is back", longest)
+				})
+			}
+		}
+	}
 }
 
 // With three members and more, k8gb sends the traffic to all other healthy geos
@@ -224,7 +287,7 @@ func TestFailoverWithMoreThanTwoMembers(t *testing.T) {
 					r := rand.New(rand.NewPCG(1, 2)) // the same in every run of the test
 					failed, last := 0, 0
 					for range samples {
-						changes, err := simulation{times, direct, tc.geos(r)}.run(r, end)
+						changes, err := simulation{times, direct, strategyFailover, tc.geos(r)}.run(r, end)
 						if err != nil {
 							t.Log(err)
 							failed++

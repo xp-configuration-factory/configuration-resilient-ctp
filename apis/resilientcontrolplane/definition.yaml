@@ -518,6 +518,14 @@ spec:
                         The Pod has one identity per cloud, so it can't read
                         members in two AWS accounts or two Azure subscriptions.
 
+                        With directApi a member sees sooner what another one has
+                        written, but not before the other's provider has written
+                        it, which takes some seconds. So the member with the
+                        lowest priority number doesn't lead at once when it
+                        comes back with directApi either, but waits for a
+                        shorter time than with mr, see
+                        failback.hysteresisPeriods.
+
                         A heartbeat that can't be read, for example for lack of
                         credentials, doesn't mean that its member is dead. A
                         member with a lower priority number that can't be read
@@ -656,22 +664,30 @@ spec:
 
                         It isn't a wait before failback. The member with the
                         lowest number waits for something else before it starts
-                        to lead: until it can have read the heartbeats of the
-                        others again, since what it knows of them can be from
-                        before it was away. That takes the time between two
-                        reads, see heartbeat.read, plus 30 seconds, so 90
-                        seconds with the default times. It starts when the
-                        member sees that the interim leader has stepped down, or
-                        that there is none. If the last known heartbeat of
-                        another member says leader, the age of that heartbeat
-                        also has to exceed heartbeat.freshnessTTLSeconds by as
-                        long. A new set gets its first leader after this wait
-                        too. It starts again after the same time away as the
-                        wait before a takeover. With heartbeat.read directApi,
-                        or without other members, there is no wait. Nor is there
-                        one for a member that leads already, unless its control
-                        plane was away:
-                        its own heartbeat is older than this product, than
+                        to lead: another member can be taking over in the same
+                        moment, and its heartbeat doesn't show that yet. So the
+                        first one's heartbeat says leader as soon as nothing but
+                        the wait or an interim leader keeps it from leading,
+                        while its status.role is still standby. The others see
+                        that and don't take over any more, and an interim leader
+                        steps down. The first one leads when that one has done
+                        so, but not before it has said leader for twice as long
+                        as it takes until all others have seen it. That is the
+                        longest time between two reads, see heartbeat.read, plus
+                        30 seconds for writing a heartbeat. With the default
+                        times the wait is 2 times 120, so 240 seconds. With
+                        heartbeat.read directApi it is 60 seconds, or 150 while
+                        one of the others can't be read.
+
+                        If the last known heartbeat of another member says
+                        leader, the age of that heartbeat also has to exceed
+                        heartbeat.freshnessTTLSeconds by the longest time
+                        between two reads. A new set gets its first leader after
+                        this wait too. It starts again after the same time away
+                        as the wait before a takeover. Without other members
+                        there is no wait. Nor is there one for a member that
+                        leads already, unless its control plane was away: its
+                        own heartbeat is older than this product, than
                         heartbeat.freshnessTTLSeconds and than
                         heartbeat.writeThrottleSeconds plus 120 seconds.
 
@@ -747,9 +763,11 @@ spec:
                   type: string
                   description: >-
                     Since when this member's heartbeat says leader although it
-                    doesn't lead yet, in seconds since the epoch. It announces a
-                    takeover so, in a set of three or more members. Not set
-                    otherwise. See failback.hysteresisPeriods.
+                    doesn't lead yet, in seconds since the epoch. The member
+                    with the lowest priority number announces so that it is
+                    back, and in a set of three or more members a later one that
+                    it takes over. Not set otherwise. See
+                    failback.hysteresisPeriods.
                 reason:
                   type: string
                   description: >-

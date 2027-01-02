@@ -30,12 +30,11 @@ const (
 var alwaysFresh = object{"freshnessTTLSeconds": 999999999}
 
 // leading is the prior status of a member that leads and has just run. Without
-// it, the member with the lowest number first waits until it has read its peers.
+// it, the member with the lowest number announces first that it takes over.
 func leading() object { return object{"role": "leader", "selfHeartbeatEpoch": farFuture} }
 
-// hasWaited is the prior status of a member that has waited for long enough to
-// lead, and has just run: its hysteresis is over, or with the lowest number, it
-// has read its peers.
+// hasWaited is the prior status of a member whose hysteresis is over, and that has
+// just run.
 func hasWaited() object {
 	return object{"role": "standby", "selfHeartbeatEpoch": farFuture, "promotionCandidateSince": "1"}
 }

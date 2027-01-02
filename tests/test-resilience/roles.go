@@ -64,6 +64,20 @@ func role(me member, role string) object {
 	}
 }
 
+// announces expects the member's heartbeat to say leader, and the composite
+// resource, which other compositions follow, to say standby.
+func announces(xr object, me member) []object {
+	return []object{
+		{
+			"apiVersion": xr["apiVersion"],
+			"kind":       xr["kind"],
+			"metadata":   xr["metadata"],
+			"status":     object{"role": "standby", "managementPolicy": []string{"Observe"}},
+		},
+		role(me, "leader"),
+	}
+}
+
 // helmRelease expects a release to be there, and these values to be among its
 // own.
 func helmRelease(name string, values object) object {
@@ -162,6 +176,9 @@ func oneOfThreeGeos(ownIP string) object {
 // roleCases are the cases that look at the decision alone, and a few that look
 // at the install of k8gb and the Gslb.
 func roleCases() []testCase {
+	recovering := smallComposite(memberA, []member{memberA, memberB}, object{"heartbeat": alwaysFresh})
+	formerLeader := withStatus(smallComposite(memberA, []member{memberA, memberB}, object{"heartbeat": alwaysFresh}),
+		object{"role": "leader", "selfHeartbeatEpoch": longAgo})
 	return []testCase{
 		// A set of one member, no peers and no Gslb: it leads.
 		{
@@ -203,8 +220,8 @@ func roleCases() []testCase {
 		// has released the leadership.
 		{
 			name:     "two-phase-handoff-wait",
-			xr:       smallComposite(memberA, []member{memberA, memberB}, object{"heartbeat": alwaysFresh}),
-			want:     []object{role(memberA, "standby")},
+			xr:       recovering,
+			want:     announces(recovering, memberA),
 			observed: []object{peerObserved(memberB, longAgo, "leader")},
 		},
 
@@ -409,10 +426,9 @@ func roleCases() []testCase {
 		// without a break: the member waits as a standby until the peer has released
 		// the leadership. Otherwise both would lead.
 		{
-			name: "recovered-former-leader-holds-for-interim-leader",
-			xr: withStatus(smallComposite(memberA, []member{memberA, memberB}, object{"heartbeat": alwaysFresh}),
-				object{"role": "leader", "selfHeartbeatEpoch": longAgo}),
-			want:     []object{role(memberA, "standby")},
+			name:     "recovered-former-leader-holds-for-interim-leader",
+			xr:       formerLeader,
+			want:     announces(formerLeader, memberA),
 			observed: []object{peerObserved(memberB, longAgo, "leader")},
 		},
 
@@ -465,7 +481,7 @@ func roleCases() []testCase {
 		// The highest priority leads.
 		behindUserGslb(testCase{
 			name: "active-active-roundrobin-highest-priority-leads",
-			xr:   withStatus(smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}), hasWaited()),
+			xr:   withStatus(smallComposite(memberA, threeClouds, object{"gslb": gslbOn("roundRobin")}), announced()),
 			want: []object{role(memberA, "leader")},
 		}, oneOfThreeGeos("1.1.1.1")),
 

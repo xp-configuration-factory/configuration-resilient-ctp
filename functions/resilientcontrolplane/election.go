@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strings"
@@ -50,12 +51,11 @@ func (d decision) heartbeatRole() string {
 //   - The hysteresis: a member that takes over from one with a higher priority
 //     waits until that has been out of the way for a while. Once it leads, it
 //     doesn't wait again unless it was away.
-//   - The announcement: a member that isn't the next one, but takes over because
-//     those before it don't, says so in its heartbeat first. Of two that take over
-//     at the same time, at least one sees the other then.
-//   - The reading: a member without one above it waits until it can have read the
-//     others again, unless it leads already. What it knows of them can be from
-//     before it was away.
+//   - The announcement: a member says in its heartbeat that it takes over before it
+//     leads. Of two that take over at the same time, at least one sees the other
+//     then. The one without one above it does so unless it leads already, and any
+//     other one if it isn't the next one, but takes over because those before it
+//     don't.
 //
 // All but the handoff start anew when the member was away before they were over.
 //
@@ -157,20 +157,23 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, 
 			leading = append(leading, other.id)
 		}
 	}
-	if len(leading) > 0 {
-		return wait{reason: "waiting for lower-priority leader(s) " + pythonList(leading) + " to release (two-phase handoff)"}
-	}
-
 	epoch := int(now.Unix())
 	window := max(1, p.hysteresisPeriods) * max(1, p.heartbeat.writeThrottle)
+	candidateSince, announcedSince := waitsSince(p, prior, epoch, window)
+	if len(leading) > 0 {
+		w := wait{reason: "waiting for lower-priority leader(s) " + pythonList(leading) + " to release (two-phase handoff)"}
+		if len(higher) == 0 {
+			w.announcedSince = cmp.Or(announcedSince, epoch)
+		}
+		return w
+	}
 	if leadsStill(p, own, higher, prior, now, window) {
 		return wait{}
 	}
-	since := waitsSince(p, prior, epoch, window)
 	if len(higher) == 0 {
-		return waitToRead(p, lower, prior, epoch, since)
+		return waitToReturn(p, lower, prior, epoch, candidateSince, announcedSince)
 	}
-	if since == 0 {
+	if candidateSince == 0 {
 		return wait{reason: "promotion candidate; starting hysteresis", candidateSince: epoch}
 	}
 	var first []string
@@ -178,16 +181,16 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, 
 		first = goFirst(p, higher)
 	}
 	turn := window + len(first)*p.heartbeat.turn()
-	elapsed := epoch - since
+	elapsed := epoch - candidateSince
 	switch {
 	case elapsed >= turn && len(first) == 0:
 		return wait{}
 	case elapsed >= turn:
-		return announce(p, first, prior, epoch)
+		return announce(p, first, epoch, candidateSince, announcedSince)
 	case len(first) > 0:
-		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds, as %s can take over first", elapsed, turn, pythonList(first)), candidateSince: since}
+		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds, as %s can take over first", elapsed, turn, pythonList(first)), candidateSince: candidateSince}
 	default:
-		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds", elapsed, turn), candidateSince: since}
+		return wait{reason: fmt.Sprintf("hysteresis %ds/%ds", elapsed, turn), candidateSince: candidateSince}
 	}
 }
 
@@ -212,12 +215,10 @@ func goFirst(p *parameters, higher []peer) []string {
 // heartbeat has said leader for long enough. Any other one has seen that within
 // untilSeen, and doesn't take over from then on. If it did before, this member sees
 // it within untilSeen after that, and becomes a standby. If its heartbeat can't be
-// read, it has stepped down by then: it doesn't lead beside a leader.
-func announce(p *parameters, first []string, prior priorStatus, epoch int) wait {
-	w := wait{candidateSince: prior.promotionCandidateSince, announcedSince: prior.takeoverAnnouncedSince}
-	if w.announcedSince <= 0 {
-		w.announcedSince = epoch
-	}
+// read, it has stepped down by then: it doesn't lead beside a leader. The last two
+// parameters are what waitsSince says.
+func announce(p *parameters, first []string, epoch, candidateSince, announcedSince int) wait {
+	w := wait{candidateSince: candidateSince, announcedSince: cmp.Or(announcedSince, epoch)}
 	elapsed, announcement := epoch-w.announcedSince, p.heartbeat.untilSeen()+max(p.heartbeat.untilSeen(), usualDelay)
 	if elapsed >= announcement {
 		return wait{}
@@ -259,25 +260,35 @@ func (h heartbeatParameters) untilRead() int {
 const usualDelay = 120
 
 // waitsSince is since when this member has been waiting to lead at epoch, the time
-// of this run, or 0 if its wait starts now. One from before it was away doesn't
-// count: what it knows of the others is from then too.
+// of this run, and since when its heartbeat has announced that without a break.
+// Each is 0 if that starts now. What is from before the member was away doesn't
+// count: what it knows of the others is from then too, and none of them has seen
+// its heartbeat meanwhile.
 //
 // It was away if its last run is longer ago than a member with a higher number
 // needs to take over from it. One with a lower number can be back sooner, but a
 // shorter limit isn't possible: where Crossplane runs the function more seldom
 // than that, the wait would never end.
-func waitsSince(p *parameters, prior priorStatus, epoch, hysteresis int) int {
+func waitsSince(p *parameters, prior priorStatus, epoch, hysteresis int) (candidate, announced int) {
 	if epoch-prior.selfHeartbeatEpoch > max(p.heartbeat.freshnessTTL, usualDelay)+hysteresis {
-		return 0
+		return 0, 0
 	}
-	return max(prior.promotionCandidateSince, 0)
+	return max(prior.promotionCandidateSince, 0), max(prior.takeoverAnnouncedSince, 0)
 }
 
-// waitToRead is what a member without one above it waits for at epoch, the time
-// of this run: until the provider can have read every other member again. Only a
-// member that leads and wasn't away doesn't wait. since is what waitsSince says.
-func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, since int) wait {
-	if len(lower) == 0 || p.heartbeat.direct { // there is none to read, or this run has read them
+// waitToReturn is what a member without one above it waits for at epoch, the time
+// of this run. What it knows of the others can be from before it was away, and one
+// of them can be taking over in this very moment, which its heartbeat doesn't show
+// yet. So this member announces that it leads from the first run on in which it
+// could, also while another one still leads, and that one steps down. Only a member
+// that leads and wasn't away doesn't wait. The last two parameters are what
+// waitsSince says.
+//
+// Within untilSeen every other member has seen the announcement, and doesn't take
+// over from then on. If one did before, this member sees it within untilSeen after
+// that. One that can't be read gets the time to run and to step down instead.
+func waitToReturn(p *parameters, lower []peer, prior priorStatus, epoch, candidateSince, announcedSince int) wait {
+	if len(lower) == 0 { // there is none to wait for
 		return wait{}
 	}
 	// With short times this is longer than what leadsStill allows. Stepping down
@@ -285,25 +296,28 @@ func waitToRead(p *parameters, lower []peer, prior priorStatus, epoch, since int
 	if prior.role == roleLeader && epoch-prior.selfHeartbeatEpoch <= p.heartbeat.writeThrottle+usualDelay {
 		return wait{}
 	}
-	if since == 0 {
-		since = epoch
+	w := wait{candidateSince: cmp.Or(candidateSince, epoch), announcedSince: cmp.Or(announcedSince, epoch)}
+	untilAnswered := p.heartbeat.untilSeen()
+	if slices.ContainsFunc(lower, func(other peer) bool { return !other.readable }) {
+		untilAnswered = max(untilAnswered, usualDelay)
 	}
-	round := p.heartbeat.untilRead()
-	if elapsed := epoch - since; elapsed < round {
-		return wait{reason: fmt.Sprintf("waiting to read the other members' heartbeats again: %ds/%ds", elapsed, round), candidateSince: since}
+	if elapsed, announcement := epoch-w.announcedSince, p.heartbeat.untilSeen()+untilAnswered; elapsed < announcement {
+		w.reason = fmt.Sprintf("announcing to the other members that this member takes over: %ds/%ds", elapsed, announcement)
+		return w
 	}
 	// By now every heartbeat was read within the last round. That of a living
 	// leader was fresh then, but may have got too old since.
 	var maybeLeading []string
-	limit := p.heartbeat.freshnessTTL + round
+	limit := p.heartbeat.freshnessTTL + p.heartbeat.untilRead()
 	for _, other := range lower {
 		if other.role == roleLeader && other.age <= limit {
 			maybeLeading = append(maybeLeading, other.id)
 		}
 	}
 	if len(maybeLeading) > 0 {
-		return wait{reason: fmt.Sprintf("lower-priority leader(s) %s may still be alive, waiting until their last heartbeat is older than %ds",
-			pythonList(maybeLeading), limit), candidateSince: since}
+		w.reason = fmt.Sprintf("lower-priority leader(s) %s may still be alive, waiting until their last heartbeat is older than %ds",
+			pythonList(maybeLeading), limit)
+		return w
 	}
 	return wait{}
 }

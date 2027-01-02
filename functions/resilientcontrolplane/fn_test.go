@@ -57,7 +57,7 @@ func xr(t *testing.T, spec, status obj) *fnv1.Resource {
 }
 
 // leading is the status of a member that leads and has just run. Without it, the
-// first member of a set waits at first until it has read the others.
+// first member of a set announces at first that it takes over.
 func leading() obj { return obj{"role": "leader", "selfHeartbeatEpoch": now} }
 
 // noCloud is for the cases that don't read one.
@@ -629,9 +629,9 @@ func TestLeadershipChange(t *testing.T) {
 		want   []string
 	}{
 		"FirstRun": {nil, []string{"NORMAL: leadership change: a none -> standby (policy ['Observe'])" +
-			": waiting to read the other members' heartbeats again: 0s/90s"}},
-		"StillWaits": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "promotionCandidateSince": strconv.Itoa(now - 60)}, nil},
-		"TakesOver": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "promotionCandidateSince": strconv.Itoa(now - 120)},
+			": announcing to the other members that this member takes over: 0s/240s"}},
+		"StillWaits": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "takeoverAnnouncedSince": strconv.Itoa(now - 60)}, nil},
+		"TakesOver": {obj{"role": "standby", "selfHeartbeatEpoch": now - 60, "takeoverAnnouncedSince": strconv.Itoa(now - 240)},
 			[]string{"NORMAL: leadership change: a standby -> leader (policy ['*'])" + reason}},
 		"Stays": {leading(), nil},
 	}

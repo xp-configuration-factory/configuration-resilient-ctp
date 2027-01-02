@@ -21,7 +21,8 @@ type gslbSignal struct {
 	// healthy is true when k8gb calls every hostname of the Gslb healthy here.
 	healthy bool
 	// active is true when k8gb's DNS answers for the hostname lead here: under
-	// failover in one geo only, otherwise in every healthy one.
+	// failover in the primary geo only while that is healthy, otherwise in every
+	// healthy one.
 	active bool
 	// missing is why there is none, for people, if that is worth a word.
 	missing string

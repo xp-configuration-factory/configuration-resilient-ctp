@@ -93,7 +93,8 @@ func (v k8gbValues) release() object {
 
 // An installCase expects a member with the lowest number to compose its
 // heartbeats, the releases and more, and nothing else. In its first reconcile it
-// is a leader alone and a standby with peers: k8gb is installed in both cases.
+// is a leader alone, and with peers a standby that announces to lead: k8gb is
+// installed in both cases.
 type installCase struct {
 	name     string
 	me       member
@@ -115,11 +116,7 @@ func (c installCase) testCase() testCase {
 	if c.refs != nil {
 		xr["spec"].(object)["crossplane"] = object{"resourceRefs": resourceRefs(c.refs)}
 	}
-	role := "leader"
-	if len(c.peers) > 0 { // it has to read them first
-		role = "standby"
-	}
-	resources := append([]object{ownHeartbeat(c.me, role)}, peerHeartbeats(c.peers...)...)
+	resources := append([]object{ownHeartbeat(c.me, "leader")}, peerHeartbeats(c.peers...)...)
 	resources = append(resources, c.releases...)
 	resources = append(resources, c.more...)
 	want := nothingBut(xr, resources...)

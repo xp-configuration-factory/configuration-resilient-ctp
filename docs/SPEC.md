@@ -135,8 +135,8 @@ composed.
 - **It has three tags:** the time in seconds since the epoch under `heartbeat.livenessKey`
   (`last-reconciliation-timestamp-utc` by default), the role under `resilient-role`, and the id
   under `resilient-cp-id`. A label in GCP can't have a colon, so the time isn't written as a date.
-- **The role is `leader` or `standby`.** A member that is about to take over can say `leader` a few
-  minutes before it leads (§7).
+- **The role is `leader` or `standby`.** A member that is about to lead can say `leader` a few
+  minutes before it does (§7). `status.role` says who leads.
 - **Not every run writes it.** The time stays until it is older than `writeThrottleSeconds`. A
   change of the role is written at once.
 - **A heartbeat without a time that can be read** counts as one that can't be read.
@@ -187,9 +187,11 @@ couldn't lead when a standby is gone.
 - **A leader that is cut off from the clouds.** Its heartbeat expires and another member takes over,
   but it can't read that, and its status goes on saying `leader`. When the connection is back, both
   lead until they have read each other's heartbeats.
-- **A control plane that was away for a few minutes while it waited to take over.** It can lead in
-  its first run after that, on what it had read before. Once it was away for longer, it waits anew
-  (§7).
+- **A control plane that was away for a few minutes while it waited to lead.** It can lead in its
+  first run after that, on what it had read before. Once it was away for longer, it waits anew (§7).
+- **A preferred member whose own heartbeat the others can't read, under `failover`.** They can't see
+  that it is back (§7) and know it only from k8gb. If one of them takes over in the moment in which
+  the first one's geo recovers, both lead until k8gb has noticed that.
 - **Times that are too short**, see `freshnessTTLSeconds` and `hysteresisPeriods` in the API.
 
 ### 6.1 What the strategy changes
@@ -243,16 +245,28 @@ turns.
 
 **Failback** is automatic. The member with the lowest number comes back:
 
-1. It sees that another one leads, stays `standby` and writes its heartbeat.
-2. The interim leader reads that the first one is alive, steps down and writes that into its own
-   heartbeat.
-3. The first one reads that and waits until it can have read all the others once more: the poll
-   interval of their heartbeats plus 30 seconds, 90 seconds by default. With `directApi` it doesn't
-   have to wait.
+1. It announces that it leads, whether another one leads or not: its heartbeat says `leader`, while
+   its `status.role` is still `standby`.
+2. An interim leader reads that, steps down and writes that into its own heartbeat.
+3. The first one reads that. It also waits until the announcement is old enough, in case another
+   member is taking over in this very moment. That one's heartbeat doesn't show it yet, and its k8gb
+   may not have noticed that the preferred geo is healthy again.
 4. It leads.
 
+The announcement lasts for 2 × (time to read + 30) seconds, with the time to read from above. After
+the first half every other member has seen it and no longer takes over. One that did before is seen
+here by the end of the second half. If one of the others can't be read, the second half is at least
+120 seconds, in which that one has run and stepped down.
+
+| With the default times, in seconds | `mr` | `directApi` |
+|---|---|---|
+| Announces that it leads | 2 × (90 + 30) = 240 | 2 × (0 + 30) = 60 |
+| The same while one of the others can't be read | 240 | (0 + 30) + 120 = 150 |
+
 Between the steps 2 and 4 nobody leads. That is intended: a time without a leader does less harm
-than one with two. A new set gets its first leader after the wait of step 3 too.
+than one with two. A new set gets its first leader after such an announcement too. If the geo of the
+first member becomes unhealthy before the end, the announcement ends, and starts anew the next time.
+It also starts anew if its control plane was away meanwhile, with the same limit as for a takeover.
 
 A leader doesn't wait again as long as its own heartbeat is recent. If its control plane was away
 for longer, it goes through the wait as the others do.
@@ -269,11 +283,12 @@ simulation that runs the function's election, not measured on real clusters:
 | Until the next run of the function | 0–66 |
 | **Failover: from the death of the leader to the next one** | **about 4 to 8 minutes, mostly 6** |
 | **The same for the third member, while the second one is alive and doesn't take over** | **about 14 to 19 minutes**, with `directApi` 10 to 14 |
-| **Failback: from the first run of the returning member until it leads** | **about 2 to 6 minutes**, of which nobody leads for 1 to 5 |
-| **A new set: until the first leader** | **about 2 minutes**, up to 3.5 |
+| **Failback: from the first run of the returning member until it leads** | **about 4 to 6 minutes**, of which nobody leads for 2 to 5 |
+| **A new set: until the first leader** | **about 4 to 6 minutes** |
 
-`heartbeat.read: directApi` shortens the failback to at most about 2 minutes, but not this failover:
-the age of a heartbeat counts from the time written in it, whoever reads it.
+`heartbeat.read: directApi` shortens the last two to about 1 to 3 minutes, and the time in which
+nobody leads during a failback to at most about 3. It doesn't shorten this failover: the age of a
+heartbeat counts from the time written in it, whoever reads it.
 
 ## 8. API — `ResilientControlPlane`
 
