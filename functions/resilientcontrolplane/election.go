@@ -161,7 +161,7 @@ func waitToLead(p *parameters, own peer, higher, lower []peer, failedOver bool, 
 
 	epoch := int(now.Unix())
 	window := max(1, p.hysteresisPeriods) * max(1, p.heartbeat.writeThrottle)
-	if leadsStill(p, own, prior, now, window) {
+	if leadsStill(p, own, higher, prior, now, window) {
 		return wait{}
 	}
 	if len(higher) == 0 {
@@ -305,8 +305,9 @@ func wasAway(p *parameters, prior priorStatus, epoch, hysteresis int) bool {
 // member may have taken over. None has in two cases:
 //
 //   - Its status is no older than the hysteresis, which a member that takes over
-//     waits out. Only the one with the highest priority waits for less. This
-//     member steps down when it reads that one's heartbeat.
+//     waits out. Only the one with the highest priority waits for less. So where
+//     there is one above this member, its status also has to be no older than it
+//     gets in normal operation, however long the hysteresis is.
 //   - Its own heartbeat, as last seen in its cloud, says leader and isn't older
 //     than freshnessTTLSeconds. Up to then it counts as alive for all others that
 //     can read it, whether they wait or not. The status has to be as recent: if
@@ -314,13 +315,18 @@ func wasAway(p *parameters, prior priorStatus, epoch, hysteresis int) bool {
 //
 // With a short hysteresis the second one is what keeps a leader: in normal
 // operation the heartbeat gets older than writeThrottleSeconds by the time until
-// Crossplane runs the function again, about a minute.
-func leadsStill(p *parameters, own peer, prior priorStatus, now time.Time, hysteresis int) bool {
+// Crossplane runs the function again, about a minute. With a freshnessTTLSeconds
+// that is shorter than that, the first one does.
+func leadsStill(p *parameters, own peer, higher []peer, prior priorStatus, now time.Time, hysteresis int) bool {
 	if prior.role != roleLeader {
 		return false
 	}
+	limit := hysteresis
+	if len(higher) > 0 {
+		limit = min(limit, p.heartbeat.writeThrottle+usualDelay)
+	}
 	age := int(now.Unix()) - prior.selfHeartbeatEpoch
-	return age <= hysteresis || own.fresh && own.role == roleLeader && age <= p.heartbeat.freshnessTTL
+	return age <= limit || own.fresh && own.role == roleLeader && age <= p.heartbeat.freshnessTTL
 }
 
 // leadershipChange tells the user that the role of this member has changed.

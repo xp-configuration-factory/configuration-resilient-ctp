@@ -176,9 +176,8 @@ couldn't lead when a standby is gone.
 - **A leader that is cut off from the clouds.** Its heartbeat expires and another member takes over,
   but it can't read that, and its status goes on saying `leader`. When the connection is back, both
   lead until they have read each other's heartbeats.
-- **A control plane that was away while it waited to take over, or as an interim leader with a
-  hysteresis longer than `freshnessTTLSeconds`.** It can lead in its first run after that, on what
-  it had read before.
+- **A control plane that was away while it waited to take over.** It can lead in its first run after
+  that, on what it had read before.
 - **Times that are too short**, see `freshnessTTLSeconds` and `hysteresisPeriods` in the API.
 
 ### 6.1 What the strategy changes

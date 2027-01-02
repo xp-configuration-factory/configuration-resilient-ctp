@@ -169,6 +169,22 @@ func electionCases() []testCase {
 			},
 		},
 
+		// With a hysteresis that is longer than its heartbeat is old: for the others it
+		// was dead all the same. The member with the lowest number doesn't wait for that
+		// long, so it may have taken over.
+		{
+			name: "returning-interim-leader-starts-a-long-hysteresis", me: second, members: []member{first, second},
+			spec: object{"failback": object{"hysteresisPeriods": 10000000}},
+			prior: object{
+				"role": "leader", "selfHeartbeatEpoch": longAgo, "promotionCandidateSince": "", "lastHandoffTime": handoff,
+			},
+			observed: []object{observedHeartbeat(first, longAgo, "leader"), observedOwnHeartbeat(second, longAgo, "leader")},
+			want: status{
+				role: "standby", reason: startsHysteresis,
+				candidateSince: newEpochString, peers: []peer{{first, dead}}, handoff: newTime,
+			},
+		},
+
 		// --- The member with the lowest number reads the others first ---------
 
 		// In a new set it knows nothing of them yet.

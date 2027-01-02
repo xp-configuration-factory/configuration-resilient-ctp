@@ -676,15 +676,17 @@ spec:
                         until it leads.
 
                         A member that has taken over stays leader as long as its
-                        own heartbeat isn't older than this product or
-                        heartbeat.freshnessTTLSeconds, whichever is longer. If
+                        own heartbeat isn't older than
+                        heartbeat.freshnessTTLSeconds. If that is short, it
+                        stays leader for as long as this product, but no longer
+                        than heartbeat.writeThrottleSeconds plus 120 seconds. If
                         it was away for longer, it waits again, since another
                         member can have taken over. In normal operation the
                         heartbeat gets as old as heartbeat.writeThrottleSeconds
-                        plus about 80 seconds. Where both limits are shorter
-                        than that, for example with 1 times 10 and a
-                        freshnessTTLSeconds of 30, the member steps down again
-                        and again.
+                        plus about 80 seconds. Where both freshnessTTLSeconds
+                        and this product are shorter than that, for example with
+                        30 and 1 times 10, the member steps down again and
+                        again.
 
                         With a product below 2 minutes, set
                         heartbeat.freshnessTTLSeconds to at least

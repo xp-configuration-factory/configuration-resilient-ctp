@@ -278,7 +278,8 @@ func TestDecide(t *testing.T) {
 }
 
 // A candidate that took over stays leader for as long as its own heartbeat counts
-// as alive for the others, also when that is longer than the hysteresis.
+// as alive for the others, whether the hysteresis is shorter or longer than that.
+// Where that time is too short for normal operation, it stays it a little longer.
 func TestHowLongALeaderStaysLeader(t *testing.T) {
 	cases := map[string]struct {
 		times setTimes
@@ -287,12 +288,15 @@ func TestHowLongALeaderStaysLeader(t *testing.T) {
 	}{
 		"Defaults":        {setTimes{180, 60, 3}, heartbeatOf(now, roleLeader), 180},
 		"ShortHysteresis": {setTimes{180, 60, 1}, heartbeatOf(now, roleLeader), 180},
+		"LongHysteresis":  {setTimes{180, 60, 5}, heartbeatOf(now, roleLeader), 180},
 		"ShortTTL":        {setTimes{120, 60, 3}, heartbeatOf(now, roleLeader), 180},
+		"ShorterTTL":      {setTimes{120, 60, 5}, heartbeatOf(now, roleLeader), 180},
 		"Shortest":        {setTimes{30, 10, 1}, heartbeatOf(now, roleLeader), 30},
 		// What didn't reach the cloud, no other member has seen.
-		"RoleIsNotInTheCloud": {setTimes{180, 60, 1}, heartbeatOf(now, roleStandby), 60},
-		"TimeIsNotInTheCloud": {setTimes{180, 60, 1}, heartbeatOf(now-100, roleLeader), 80},
-		"NothingInTheCloud":   {setTimes{180, 60, 1}, nil, 60},
+		"RoleIsNotInTheCloud":                  {setTimes{180, 60, 1}, heartbeatOf(now, roleStandby), 60},
+		"TimeIsNotInTheCloud":                  {setTimes{180, 60, 1}, heartbeatOf(now-100, roleLeader), 80},
+		"NothingInTheCloud":                    {setTimes{180, 60, 1}, nil, 60},
+		"NothingInTheCloudWithALongHysteresis": {setTimes{600, 60, 5}, nil, 180},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -303,6 +307,26 @@ func TestHowLongALeaderStaysLeader(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A leader that wasn't away stays it with all times with which one of the two
+// limits, the hysteresis and freshnessTTLSeconds, is long enough.
+func TestLeaderThatWasNotAwayStaysLeader(t *testing.T) {
+	for _, freshnessTTL := range []int{30, 60, 120, 180, 240, 600} {
+		for _, writeThrottle := range []int{10, 30, 60, 120, 300} {
+			for _, hysteresisPeriods := range []int{1, 2, 3, 5, 10, 30} {
+				times := setTimes{freshnessTTL, writeThrottle, hysteresisPeriods}
+				p := times.member("b", 2)
+				enough := max(freshnessTTL, writeThrottle*hysteresisPeriods)
+				for age := 0; age <= min(writeThrottle+usualDelay, enough); age++ {
+					if !staysLeader(p, heartbeatOf(now, roleLeader), age, dead("a", 1, roleLeader)) {
+						t.Errorf("%+v: it steps down after %d seconds", times, age)
+						break
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -400,18 +424,35 @@ func TestReturningMemberFindsTheLeader(t *testing.T) {
 // another one can have taken its place: one that waits out the hysteresis first,
 // or the one with the lowest number, which waits for less.
 func TestReturningLeaderIsLaterThanNoOther(t *testing.T) {
-	for _, times := range []setTimes{
-		{30, 10, 1}, // the smallest that the XRD accepts
-		{180, 60, 1}, {180, 30, 2}, {180, 60, 3}, {240, 60, 1},
+	for _, tc := range []struct {
+		setTimes
+		direct bool
+	}{
+		{setTimes{30, 10, 1}, false}, // the smallest that the XRD accepts
+		{setTimes{180, 60, 1}, false},
+		{setTimes{180, 30, 2}, false},
+		{setTimes{180, 60, 3}, false},
+		{setTimes{240, 60, 1}, false},
+		{setTimes{120, 60, 3}, false},
+		// The hysteresis is longer than freshnessTTLSeconds.
+		{setTimes{180, 60, 5}, false},
+		{setTimes{120, 60, 5}, false},
+		{setTimes{600, 60, 30}, false},
+		// Nor does the one with the lowest number wait until it has read the others.
+		{setTimes{30, 10, 1}, true},
+		{setTimes{180, 60, 3}, true},
+		{setTimes{180, 60, 5}, true},
+		{setTimes{600, 60, 30}, true},
 	} {
-		t.Run(fmt.Sprintf("%+v", times), func(t *testing.T) {
-			for _, other := range []*parameters{times.member("a", 1), times.member("c", 3)} {
-				b := times.member("b", 2)
+		t.Run(fmt.Sprintf("%+v direct %t", tc.setTimes, tc.direct), func(t *testing.T) {
+			a, b, c := tc.member("a", 1), tc.member("b", 2), tc.member("c", 3)
+			a.heartbeat.direct, b.heartbeat.direct, c.heartbeat.direct = tc.direct, tc.direct, tc.direct
+			for _, other := range []*parameters{a, c} {
 				var prior priorStatus
-				for away := range 1000 {
+				for away := range 3000 {
 					// The other one runs every second and sees the last heartbeat of b.
 					peers := []peer{peerOf(b.identity, heartbeatOf(now, roleLeader), b.heartbeat, at(now+away))}
-					if other.identity.priority == 3 {
+					if other == c {
 						peers = append(peers, dead("a", 1, roleLeader))
 					}
 					d := decide(other, gslbSignal{healthy: true, active: true}, peer{}, peers, prior, at(now+away))
@@ -459,7 +500,7 @@ func (s setTimes) member(id string, priority int) *parameters {
 // Two members that see each other are never both leader, and after enough time
 // one of them is and stays it: also through a failover and back.
 func TestFailoverAndBack(t *testing.T) {
-	for _, times := range []setTimes{{180, 60, 3}, {180, 60, 1}, {180, 30, 2}, {180, 10, 1}, {240, 60, 1}} {
+	for _, times := range []setTimes{{180, 60, 3}, {180, 60, 1}, {180, 30, 2}, {180, 10, 1}, {240, 60, 1}, {180, 60, 5}} {
 		t.Run(fmt.Sprintf("%+v", times), func(t *testing.T) { failoverAndBack(t, times) })
 	}
 }
